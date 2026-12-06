@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='utf-8'?>
+<configuration>
+  <input>
+    <net-file value="../../j107_j2/Antwerp.j107-j2.net.xml" />
+    <route-files value="Antwerp_J2_easy-s44.rou.xml" />
+    <additional-files value="detectors.add.xml" />
+  </input>
+  <time>
+    <begin value="0" />
+    <step-length value="0.1" />
+    <end value="3600" />
+  </time>
+  <processing>
+    <lateral-resolution value="0.8" />
+    <collision.check-junctions value="true" />
+    <collision.action value="remove" />
+    <time-to-teleport value="-1" />
+    <time-to-teleport.highways value="-1" />
+    <time-to-teleport.disconnected value="-1" />
+    <time-to-teleport.bidi value="-1" />
+    <time-to-teleport.ride value="-1" />
+    <max-depart-delay value="-1" />
+    <sloppy-insert value="false" />
+  </processing>
+  <random_number>
+    <seed value="44" />
+  </random_number>
+</configuration>
