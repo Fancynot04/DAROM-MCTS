@@ -11,15 +11,12 @@ from time import perf_counter
 from types import SimpleNamespace
 
 import numpy as np
-import torch
 
 from src.envs.j2_driving_evaluation import DrivingEvaluation, front_leader
 from src.envs.j2_driving_samples import EGO, _vehicle
 from src.envs.j2_learning import J2Collector, J2LearningEnv
 from src.experiment_tracking import sha256 as file_sha256
-from src.j2_checkpoint import read_checkpoint
 from src.j2_counterfactual_metrics import RouteStation, compare_window, delta
-from src.j2_training import _make_env, _policy_from_checkpoint, _resolve_reward, policy_action
 
 
 HORIZONS = (5, 10, 15, 20, 30)
@@ -226,12 +223,17 @@ def replay_prefix(collector, prefix, *, fingerprint=True, reset=True):
 
 
 def branch_run(case, output, binary, prefix, actor, treatment, checkpoint_environment=None):
+    if actor is not None:
+        from src.j2_training import policy_action
+
     output.mkdir()
     driving = DrivingEvaluation(output / "driving")
     if checkpoint_environment is None:
         env = J2LearningEnv(case["config"], binary, output / "sumo", route_sha256=case.get("route_sha256"),
                             driving_evaluation=driving)
     else:
+        from src.j2_training import _make_env, _resolve_reward
+
         args = SimpleNamespace(legal_actions=case.get("legal_actions"), config=case["config"], sumo_binary=binary, output=output,
                                route_sha256=case.get("route_sha256"))
         _resolve_reward(args, checkpoint_environment)
@@ -347,6 +349,8 @@ def comparison_series(lc, keep):
 
 
 def run_pair(case, root, binary):
+    import torch
+
     torch.set_num_threads(1)
     pair_id = case["pair_id"]
     if (not pair_id or Path(pair_id).name != pair_id or pair_id in (".", "..")
@@ -356,6 +360,9 @@ def run_pair(case, root, binary):
     prefix = read_prefix(Path(case["prefix"]), case["decision_step"])
     checkpoint_environment = None
     if case.get("checkpoint"):
+        from src.j2_checkpoint import read_checkpoint
+        from src.j2_training import _policy_from_checkpoint
+
         checkpoint = Path(case["checkpoint"])
         state = read_checkpoint(checkpoint)
         actor, _ = _policy_from_checkpoint(state, "cpu", case.get("variant"))
@@ -429,6 +436,8 @@ def run_pair(case, root, binary):
 
 
 def main():
+    import torch
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", required=True, type=Path, help="JSON array of case specifications")
     parser.add_argument("--sumo-binary", required=True, type=Path)

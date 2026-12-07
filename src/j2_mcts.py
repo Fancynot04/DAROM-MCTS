@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 import gzip
 import json
@@ -11,6 +12,7 @@ from random import Random
 import re
 from statistics import mean, median
 import subprocess
+import sys
 from time import perf_counter
 import traceback
 from xml.etree import ElementTree as ET
@@ -140,6 +142,12 @@ class SearchConfig:
         }}
 
 
+def supports_fork(settings, *, development=False):
+    baseline = SearchConfig.driving_variant("v3-b")
+    return (settings == replace(baseline, iterations=settings.iterations)
+            and (settings.iterations == baseline.iterations or development and settings.iterations > 0))
+
+
 @dataclass
 class Node:
     visits: int = 0
@@ -203,7 +211,7 @@ class FrontTtc:
         return value - TTC_EXPOSURE_WEIGHT * min(1., self.exposure_s)
 
 
-def advance_macro(collector, action, *, history=None, write_step=None, timing=None, safety=None, observe_step=None):
+def advance_macro(collector, action, *, history=None, write_step=None, timing=None, safety=None, observe_step=None, live_reward=None):
     """Execute the same five microsteps in the search and in the driving process."""
     env = collector.env
     executed = 0
@@ -217,6 +225,8 @@ def advance_macro(collector, action, *, history=None, write_step=None, timing=No
         route_node = env._route_lane_position(EGO) if write_step else None
         result = collector.step(frame, raw)
         terminal = terminal_outcome(result, frame)
+        if live_reward is not None:
+            live_reward.observe(result, DT)
         if result.advanced:
             executed += 1
             if history is not None:
@@ -441,9 +451,11 @@ def probe_backup(worker, first, backup, config, deadline):
     return result(INSUFFICIENT, reason, margins)
 
 
-def safety_root(root, legal, config, probe, *, audit=False, deadline=None):
+def safety_root(root, legal, config, probe, *, audit=False, deadline=None, candidates=None, reopening=None):
     ranked = ranked_root(root, config.root_selection, config.action_order)
     ranked.extend(action for action in legal if action not in root.children)
+    if candidates is not None:
+        ranked = [action for action in ranked if action in candidates]
     records = {action: [] for action in legal}
     rejected = {action: child.first_failure for action, child in root.children.items()
                 if HARD_FIRST.intersection(child.first_macro_failures)}
@@ -456,20 +468,30 @@ def safety_root(root, legal, config, probe, *, audit=False, deadline=None):
         trials.extend((action, brakes[-1]) for action in (*brakes, *priority))
     trials.extend((action, FALLBACK) for action in ranked)
     calls = 0
-    selected = None
-    for action, backup in dict.fromkeys(trials):
-        if calls >= config.backup.max_probes or (deadline is not None and perf_counter() >= deadline):
-            break
-        if action not in records or action in rejected:
-            continue
-        evidence = probe(action, backup)
-        records[action].append(evidence)
-        calls += 1
-        if evidence["status"] == FEASIBLE:
-            selected = action
-            break
-        if evidence["status"] == INFEASIBLE:
-            rejected[action] = evidence["terminal"]
+
+    def try_trials(options, budget):
+        nonlocal calls
+        limit = calls + budget
+        for action, backup in dict.fromkeys(options):
+            if calls >= limit or (deadline is not None and perf_counter() >= deadline):
+                break
+            if action not in records or action in rejected:
+                continue
+            evidence = probe(action, backup)
+            records[action].append(evidence)
+            calls += 1
+            if evidence["status"] == FEASIBLE:
+                return action
+            if evidence["status"] == INFEASIBLE:
+                rejected[action] = evidence["terminal"]
+        return None
+
+    selected = try_trials(trials, config.backup.max_probes)
+    if selected is None and candidates is not None and (deadline is None or perf_counter() < deadline):
+        # Use the same check and original action order for excluded actions.
+        # Keep first-pass evidence for the original risk-minimization fallback.
+        reopening.extend(action for action in legal if action not in candidates)
+        selected = try_trials(((action, FALLBACK) for action in reopening), len(reopening))
 
     if selected is None:
         def risk(item):
@@ -518,7 +540,7 @@ def safety_root(root, legal, config, probe, *, audit=False, deadline=None):
     return selected, fallback, rows, calls
 
 
-def simulate_iteration(worker, root, root_legal, config, rng, times, counts, partition_root):
+def simulate_iteration(worker, root, root_legal, config, rng, times, counts, partition_root, *, root_override=None):
     """Follow one UCT path and evaluate its suffix before the parent backs it up."""
     env = worker.env
     start = perf_counter()
@@ -533,7 +555,10 @@ def simulate_iteration(worker, root, root_legal, config, rng, times, counts, par
     counts["future_calls"] += 1
     for depth in range(config.horizon_macros):
         advance_started = perf_counter()
-        legal = root_legal if depth == 0 and partition_root is not None else legal_actions(env, config.action_order)
+        if depth == 0 and (partition_root is not None or root_override is not None):
+            legal = root_override if root_override is not None else root_legal
+        else:
+            legal = legal_actions(env, config.action_order)
         times["rollout"] += perf_counter() - advance_started
         start = perf_counter()
         action, expanded = select_action(node, legal, config)
@@ -579,11 +604,12 @@ def simulate_iteration(worker, root, root_legal, config, rng, times, counts, par
     return sample, breakdown
 
 
-def search(live, worker, history, config, rng, *, deadline=None, partition_root=None, audit_safety=False, fork=None):
+def search(live, worker, history, config, rng, *, deadline=None, partition_root=None, audit_safety=False, fork=None,
+           root_override=None, collect=False, development=False):
     """A new tree per real decision. Only the caller applies the selected action."""
     started = perf_counter()
     if fork is not None and (fork.live.env is not live or worker is not None or partition_root is not None
-                             or config != SearchConfig.driving_variant("v3-b")):
+                             or not supports_fork(config, development=development)):
         raise ValueError("Fork search requires the live collector and frozen serial V3-B settings")
     root = Node()
     if partition_root is None:
@@ -598,6 +624,11 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
         if (live is not None or not root_legal or not expected or config.backup is not None
                 or config.root_selection != "visits"):
             raise ValueError("A worker partition must receive the live fingerprint and its assigned actions")
+    if root_override is not None and (partition_root is not None or not root_override
+                                      or len(set(root_override)) != len(root_override)
+                                      or not set(root_override) <= set(root_legal)
+                                      or config.backup is None or audit_safety):
+        raise ValueError("Root guidance requires legal actions and serial V3-B safety")
     times = Counter()
     counts = Counter()
     samples = []
@@ -605,9 +636,12 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
     error = None
     times["validation"] = perf_counter() - started
 
+    iteration_options = {} if root_override is None else {"root_override": root_override}
+
     def fork_iteration(collector):
         child_times, child_counts = Counter(), Counter()
-        sample, breakdown = simulate_iteration(collector, root, root_legal, config, rng, child_times, child_counts, None)
+        sample, breakdown = simulate_iteration(collector, root, root_legal, config, rng, child_times, child_counts, None,
+                                                **iteration_options)
         return sample, breakdown, child_times, child_counts
 
     try:
@@ -617,7 +651,8 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
                 break
             if fork is None:
                 worker = restore_root(worker, live, history, expected, times, counts)
-                sample, breakdown = simulate_iteration(worker, root, root_legal, config, rng, times, counts, partition_root)
+                sample, breakdown = simulate_iteration(worker, root, root_legal, config, rng, times, counts, partition_root,
+                                                        **iteration_options)
             else:
                 sample, breakdown, child_times, child_counts = fork.run(fork_iteration, deadline)
                 times.update(child_times)
@@ -678,9 +713,13 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
             return evidence
 
         calls = None
+        reopening = []
+        safety_options = {}
+        if root_override is not None and len(root_override) < len(root_legal):
+            safety_options = dict(candidates=root_override, reopening=reopening)
         try:
             action, fallback, backup_rows, calls = safety_root(root, root_legal, config, probe,
-                                                              audit=audit_safety, deadline=deadline)
+                                                              audit=audit_safety, deadline=deadline, **safety_options)
         except ForkDeadline:
             expired = True
         except (TraCIException, FatalTraCIError, OSError, RuntimeError) as exc:
@@ -692,6 +731,8 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
                              audit_probe_seconds=None if calls is None else sum(probe_seconds[calls:]),
                              **{key: backup_counts[key] for key in SEARCH_COUNTS},
                              **{f"{key}_seconds": backup_times[key] for key in SEARCH_TIMES})
+        if collect:
+            backup_report["reopened"] = bool(reopening)
     start = perf_counter()
     if live is not None and expected is not None and root_state(live) != expected:
         raise RuntimeError("The driving state changed during isolated search")
@@ -717,6 +758,7 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
     return action, dict(iterations=root.visits, requested_iterations=config.iterations, fallback=fallback, error=error,
                         computation_limit=expired, depth=counts["depth"], legal_count=len(root_legal),
                         **({"backup_safety": backup_report} if config.backup is not None else {}),
+                        **({"root_hash": expected} if collect else {}),
                         **({"fork": fork.metrics()} if fork is not None else {}),
                         unvisited=unvisited, first_expansion_order=list(root.children), simulations=samples,
                         **{key: counts[key] for key in SEARCH_COUNTS},
@@ -743,12 +785,18 @@ def jsonl(stream, row):
 
 
 def run_episode(config, route_hash, binary, folder, settings, search_seed, cutoff, backend, wall_limit=None, *,
-                lateral_recovery=False, search_workers=1, driving_evaluation=False):
+                lateral_recovery=False, search_workers=1, driving_evaluation=False, guidance=None,
+                experience_seed=None, development=False):
     if search_workers != 1 and (settings.backup is not None or settings.root_selection != "visits"):
         raise ValueError("V3 driving variants require serial search")
     use_fork = backend == "fork"
-    if use_fork and settings != SearchConfig.driving_variant("v3-b"):
+    if use_fork and not supports_fork(settings, development=development):
         raise ValueError("Fork episodes require frozen serial V3-B settings")
+    if guidance is not None:
+        from src.j2_mcts_rl import MacroReward, experience, observe
+
+        if experience_seed is None or experience_seed in FORMAL_SEEDS or not supports_fork(settings, development=True):
+            raise ValueError("Experience requires serial V3-B and a development seed")
     start = perf_counter()
     deadline = None if wall_limit is None else start + wall_limit
     driving = DrivingEvaluation(folder / "driving") if driving_evaluation else None
@@ -785,25 +833,58 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                        background_lane_change_model="SL2015 (0.8 m sublanes; archived vTypes use default)")
         namespace = env.controllers[EGO].execution._episode_id
         initial = sample(env)
+        route = RouteCost(env) if guidance is not None else None
+        experience_file = (folder / "experience.jsonl").open("x") if guidance is not None else nullcontext()
+        pending = None
+        obs = None
         with ((folder / "steps.jsonl").open("x") as steps,
               (folder / "decisions.jsonl").open("x") as log_stream,
-              (folder / "log-timing.jsonl").open("x") as log_timing):
+              (folder / "log-timing.jsonl").open("x") as log_timing,
+              experience_file as experience_stream):
             while term is None and (cutoff is None or len(decisions) < cutoff):
                 if deadline is not None and perf_counter() >= deadline:
                     computation_cutoff = True
                     break
+                options = {}
+                if guidance is not None:
+                    started_decision = perf_counter()
+                    root_legal = legal_actions(env, settings.action_order)
+                    if obs is None:
+                        obs = observe(env, root_legal, settings.action_order, route)
+                    plan = guidance.plan(obs, root_legal, settings.action_order)
+                    preferred = plan.search_actions(guidance.mode, root_legal)
+                    options = dict(root_override=None if preferred == root_legal else preferred, collect=True,
+                                   development=development)
+                elif development:
+                    options = dict(development=True)
                 if parallel is None:
                     fork = ForkRollouts(live, folder) if use_fork else None
-                    action, row = search(env, worker, history, settings, rng, deadline=deadline, fork=fork)
+                    action, row = search(env, worker, history, settings, rng, deadline=deadline, fork=fork, **options)
                 else:
                     action, row = parallel.search(env, history, settings, rng, deadline=deadline)
                 decision = dict(step=env.active_steps[EGO], time_s=sim.getTime(),
                                 route_node=env._route_lane_position(EGO), selected=action, **row)
                 timing = Counter(execution_seconds=0., step_log_seconds=0.)
                 if action is not None:
-                    _, term = advance_macro(live, action, history=history, timing=timing,
+                    reward = MacroReward() if guidance is not None else None
+                    executed, term = advance_macro(live, action, history=history, timing=timing, live_reward=reward,
                                             write_step=lambda data: jsonl(steps, normalize_ids(data, namespace)))
                 decision.update(timing, terminal=term, applied=action is not None)
+                if guidance is not None and action is not None:
+                    if executed:
+                        successor = None if term else observe(env, legal_actions(env), settings.action_order, route)
+                        if pending is not None:
+                            jsonl(experience_stream, pending[0])
+                        elapsed = perf_counter() - started_decision
+                        pending = (experience(experience_seed, guidance, settings.action_order, obs,
+                                              successor, plan, decision, reward, elapsed), reward)
+                        obs = successor
+                    elif term and pending is not None:
+                        # The collector attributes a pre-action terminal to the preceding applied control.
+                        record, previous_reward = pending
+                        previous_reward.merge(reward)
+                        record.update(terminal_reason=term["reason"], reward=previous_reward.record(),
+                                      next_observation=None, next_legal_mask=(False,) * len(ACTION_ORDER))
                 log_seconds = jsonl(log_stream, decision)
                 jsonl(log_timing, dict(step=decision["step"], decision_log_seconds=log_seconds))
                 decision["decision_log_seconds"] = log_seconds
@@ -813,6 +894,8 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                         raise RuntimeError(row["error"])
                     computation_cutoff = True
                     break
+            if pending is not None:
+                jsonl(experience_stream, pending[0])
         record = episode_metrics(folder / "steps.jsonl", initial)
         if driving is not None and term is not None:
             manifest, = driving.output.glob("episode-*/manifest.json")
@@ -964,6 +1047,41 @@ def profile(config, route_hash, binary, folder, settings, search_seed, backend, 
     return result
 
 
+def collect_episodes(args, seeds, index_file, source_commit, checkpoint_hash):
+    """Schedule independent CLI processes. Only the scheduler owns extra threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    common = [sys.executable, "-B", "-m", "src.j2_mcts", "--variant", "v3-b",
+              "--replay-backend", "fork", "--collect-experience", "--traffic", str(args.traffic),
+              "--traffic-index", str(index_file), "--sumo-binary", str(args.sumo_binary),
+              "--search-seed", str(args.search_seed), "--rl-mode", args.rl_mode,
+              "--rl-top-k", args.rl_top_k, "--rl-explore", str(args.rl_explore)]
+    for name, value in (("source-commit", source_commit), ("iterations", args.iterations),
+                        ("max-decisions", args.max_decisions), ("max-wall-seconds", args.max_wall_seconds),
+                        ("libsumo-path", args.libsumo_path),
+                        ("rl-checkpoint", args.rl_checkpoint), ("rl-checkpoint-sha256", checkpoint_hash)):
+        if value is not None:
+            common.extend((f"--{name}", str(value)))
+    if args.development_budget:
+        common.append("--development-budget")
+    if args.driving_evaluation:
+        common.append("--driving-evaluation")
+
+    def run(seed):
+        output = args.output / "episodes" / str(seed)
+        logfile = args.output / f"episode-{seed}.log"
+        with logfile.open("x") as log_stream:
+            result = subprocess.run([*common, "--seed", str(seed), "--output", str(output)],
+                                    stdout=log_stream, stderr=subprocess.STDOUT, check=False)
+        summary = output / str(seed) / "summary.json"
+        outcome = json.loads(summary.read_text())["disposition"] if result.returncode == 0 else "Runtime Error"
+        return dict(seed=seed, summary=str(summary) if summary.is_file() else None, outcome=outcome,
+                    exit_code=result.returncode, log=str(logfile))
+
+    with ThreadPoolExecutor(max_workers=args.episode_workers) as pool:
+        return list(pool.map(run, seeds))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("traffic", "sumo-binary", "output"):
@@ -987,6 +1105,7 @@ def main():
     parser.add_argument("--source-commit", help="Full Git SHA for an archived source tree without Git metadata.")
     parser.add_argument("--replay-backend", choices=("fresh", "reload", "fork"),
                         help="Use TraCI history replay, or a Linux Libsumo fork for each serial V3-B branch.")
+    parser.add_argument("--libsumo-path", type=Path, help="Directory containing an existing Libsumo binding.")
     parser.add_argument("--profile", action="store_true",
                         help="Measure three reference states on a development seed; no driving outcome evaluation.")
     parser.add_argument("--profile-iterations", type=int, nargs=3, metavar=("FOLLOWING", "MOVING", "EXIT"))
@@ -995,15 +1114,30 @@ def main():
                         help="Allow checked lateral requests after a stale unsettled stationary maneuver.")
     parser.add_argument("--driving-evaluation", action="store_true",
                         help="Record stable changes and measured passes on the real driving instance.")
+    parser.add_argument("--rl-mode", choices=("baseline", "shadow", "guided", "pruned"), default="baseline")
+    parser.add_argument("--rl-checkpoint", type=Path, help="JSON inference export from the separate DQN trainer.")
+    parser.add_argument("--rl-checkpoint-sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--rl-top-k", choices=("3", "5", "8", "all"), default="5")
+    parser.add_argument("--rl-explore", type=float, default=None,
+                        help="Probability of full native-order search at a pruned decision (default 0.10).")
+    parser.add_argument("--collect-experience", action="store_true", help="Record development macro transitions.")
+    parser.add_argument("--episode-workers", type=int, choices=range(1, 9), default=1,
+                        help="Independent episode processes for Fork experience collection.")
+    parser.add_argument("--development-budget", action="store_true",
+                        help="Allow a different iteration count for development V3-B Fork runs.")
     args = parser.parse_args()
+    if args.rl_explore is None:
+        args.rl_explore = .1 if args.rl_mode == "pruned" else 0.
     preset = SearchConfig.driving_variant(args.variant) if args.variant else SearchConfig()
     settings = replace(preset, iterations=preset.iterations if args.iterations is None else args.iterations,
                        horizon_macros=args.horizon_macros, rollout=args.rollout or preset.rollout,
                        ttc_exposure=args.ttc_exposure)
     backend = args.replay_backend or ("reload" if args.variant else "fresh")
     if backend == "fork" and (args.variant != "v3-b" or args.profile or args.search_workers != 1
-                              or settings != SearchConfig.driving_variant("v3-b")):
-        parser.error("Fork requires the frozen --variant v3-b settings and one search worker")
+                              or not supports_fork(settings, development=args.development_budget)):
+        parser.error("Fork requires serial V3-B settings. Use --development-budget to change only iterations.")
+    if args.libsumo_path is not None and backend != "fork":
+        parser.error("--libsumo-path applies only to the Fork backend")
     lateral_recovery = args.lateral_recovery or args.variant is not None
     index_file = args.traffic_index or args.traffic / "input-index.json"
     index = json.loads(index_file.read_text())
@@ -1011,6 +1145,34 @@ def main():
         parser.error("Use an archived J2 Medium input manifest")
     seeds = tuple(args.seed) if args.seed else FORMAL_SEEDS
     formal = any(seed in FORMAL_SEEDS for seed in seeds)
+    collect = args.collect_experience or args.rl_mode != "baseline"
+    if formal and (collect or args.development_budget or args.episode_workers > 1):
+        parser.error("Formal seeds cannot be used for guidance, experience, or development budgets")
+    if (collect or args.development_budget) and (args.variant != "v3-b" or args.profile
+                                                or not supports_fork(settings, development=True)
+                                                or args.search_workers != 1):
+        parser.error("Experience and development budgets require serial V3-B")
+    if args.development_budget and backend != "fork":
+        parser.error("--development-budget is for V3-B Fork")
+    needs_model = args.rl_mode != "baseline"
+    if needs_model != bool(args.rl_checkpoint) or (args.rl_checkpoint_sha256 and not needs_model):
+        parser.error("Shadow, guided and pruned modes each require one exported Q model")
+    if not 0 <= args.rl_explore <= 1 or args.rl_mode != "pruned" and args.rl_explore:
+        parser.error("Full-root exploration probability must be in [0,1] and is only for pruned mode")
+    if args.episode_workers > 1 and (not collect or backend != "fork"):
+        parser.error("Episode parallelism requires V3-B Fork experience collection")
+    network = checkpoint_hash = None
+    if collect:
+        from src.j2_mcts_rl import OBS_VERSION, ExportedQ, Guidance
+
+        if needs_model:
+            from hashlib import sha256 as hash_bytes
+
+            checkpoint = args.rl_checkpoint.read_bytes()
+            checkpoint_hash = hash_bytes(checkpoint).hexdigest()
+            if args.rl_checkpoint_sha256 and checkpoint_hash != args.rl_checkpoint_sha256:
+                parser.error("Q inference checkpoint changed after collection was scheduled")
+            network = ExportedQ(json.loads(checkpoint), ACTION_ORDER)
     if formal and (index["eval_seeds"] != list(FORMAL_SEEDS) or any(s not in FORMAL_SEEDS for s in seeds)
                    or args.max_decisions is not None or args.profile):
         parser.error("Formal seeds require the frozen holdout manifest and the natural task time limit")
@@ -1067,7 +1229,15 @@ def main():
                     lateral_recovery=lateral_recovery, search_workers=args.search_workers,
                     driving_evaluation=args.driving_evaluation,
                     max_wall_seconds=args.max_wall_seconds, profile_iterations=profile_iterations if args.profile else None,
-                    action_order=settings.action_order, fallback=FALLBACK, macro_steps=MACRO_STEPS, micro_step_s=DT))
+                    action_order=settings.action_order, fallback=FALLBACK, macro_steps=MACRO_STEPS, micro_step_s=DT,
+                    **(dict(experience=dict(mode=args.rl_mode, observation_version=OBS_VERSION,
+                                            top_k=args.rl_top_k, explore_probability=args.rl_explore,
+                                            q_sha256=checkpoint_hash, episode_workers=args.episode_workers))
+                       if collect else {})))
+    if args.episode_workers > 1:
+        results = collect_episodes(args, seeds, index_file, source_commit, checkpoint_hash)
+        write_json(args.output / "status.json", results)
+        return any(r["outcome"] == "Runtime Error" for r in results)
     results = []
     for seed, config, route_hash in inputs:
         folder = args.output / str(seed)
@@ -1076,10 +1246,14 @@ def main():
             row = profile(config, route_hash, args.sumo_binary, folder, settings, args.search_seed,
                           backend, profile_iterations, lateral_recovery=lateral_recovery)
         else:
+            guidance = (Guidance(args.rl_mode, None if args.rl_top_k == "all" else int(args.rl_top_k),
+                                 network, args.rl_explore, Random(f"{seed}:{args.search_seed}:root-exploration"))
+                        if collect else None)
             row = run_episode(config, route_hash, args.sumo_binary, folder, settings, args.search_seed,
                               args.max_decisions, backend, args.max_wall_seconds,
                               lateral_recovery=lateral_recovery, search_workers=args.search_workers,
-                              driving_evaluation=args.driving_evaluation)
+                              driving_evaluation=args.driving_evaluation, guidance=guidance, experience_seed=seed,
+                              development=args.development_budget)
         results.append(dict(seed=seed, summary=str(folder / "summary.json"), outcome=row["disposition"]))
         print(seed, row["disposition"], row["active_steps"], flush=True)
     write_json(args.output / "status.json", results)

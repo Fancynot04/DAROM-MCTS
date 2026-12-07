@@ -92,3 +92,6 @@
 !/tests/test_stalled.py
 
 !/src/j2_mcts_fork.py
+!/src/j2_mcts_rl.py
+!/src/j2_mcts_dqn.py
+!/tests/test_j2_mcts_rl.py

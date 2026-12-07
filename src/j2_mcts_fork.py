@@ -15,6 +15,8 @@ class ForkDeadline(TimeoutError):
 
 
 def require_single_thread():
+    if "torch" in sys.modules:
+        raise RuntimeError("Run PyTorch training and inference export outside the Libsumo Fork process")
     if sys.platform != "linux" or len(list(Path("/proc/self/task").iterdir())) != 1:
         raise RuntimeError("Libsumo fork requires a single native thread on Linux")
 
@@ -25,10 +27,13 @@ def bootstrap_affinity():
         return None
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--replay-backend")
+    parser.add_argument("--libsumo-path", type=Path)
     args, _ = parser.parse_known_args()
     if args.replay_backend != "fork":
         return None
     require_single_thread()
+    if args.libsumo_path is not None:
+        sys.path.insert(0, str(args.libsumo_path.resolve(strict=True)))
     affinity = os.sched_getaffinity(0)
     os.sched_setaffinity(0, {min(affinity)})
     return affinity
