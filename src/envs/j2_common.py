@@ -52,6 +52,7 @@ class J2CommonWorld(SumoWorld):
         self.snapshot_diagnostics = False
         self.reload_on_reset = False
         self.skip_schema_validation = False
+        self.use_libsumo = False
 
         hashes = dict(line.split(maxsplit=1)[::-1] for line in (FROZEN / "SHA256SUMS").read_text().splitlines()
                       if line.strip())
@@ -153,8 +154,19 @@ class J2CommonWorld(SumoWorld):
         if self.lanechange_output is not None:
             command.extend(["--lanechange-output", str(self.lanechange_output),
                             "--lanechange-output.started", "true", "--lanechange-output.ended", "true"])
-        traci.start(command, label=self.label)
-        self.conn = traci.getConnection(self.label)
+        if self.use_libsumo:
+            from src.j2_mcts_fork import load_libsumo, require_single_thread
+
+            require_single_thread()
+            libsumo = load_libsumo()
+            if libsumo.isLoaded():
+                raise RuntimeError("A Libsumo instance is already active in this process")
+            libsumo.start(command)
+            self.conn = libsumo
+            self.runtime.update(binding="libsumo", libsumo_sha256=sha256(Path(libsumo._libsumo.__file__)))
+        else:
+            traci.start(command, label=self.label)
+            self.conn = traci.getConnection(self.label)
         return self._validate_start(command)
 
     def _validate_start(self, command):

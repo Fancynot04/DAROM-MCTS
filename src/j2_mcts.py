@@ -1,4 +1,4 @@
-"""Pure UCT for J2 with an isolated SUMO worker and full history replay."""
+"""Pure UCT for J2 with isolated native SUMO branches."""
 
 import argparse
 from collections import Counter
@@ -14,6 +14,10 @@ import subprocess
 from time import perf_counter
 import traceback
 from xml.etree import ElementTree as ET
+
+from src.j2_mcts_fork import ForkDeadline, ForkRollouts, bootstrap_affinity, restore_affinity
+
+_import_affinity = bootstrap_affinity() if __name__ == "__main__" else None
 
 from traci.exceptions import FatalTraCIError, TraCIException
 
@@ -32,6 +36,8 @@ from src.j2_driving_behavior import topology_transitions
 from src.j2_implicit_reward import J2ImplicitRewardEnv
 from src.j2_mcts_safety import BackupConfig, BackupTrace, FEASIBLE, INFEASIBLE, INSUFFICIENT
 
+if _import_affinity is not None:
+    restore_affinity(_import_affinity)
 
 CONDITION = "无观测延迟、同 SUMO 模型推演的理想化规划基线"
 MACRO_STEPS = 5
@@ -512,9 +518,73 @@ def safety_root(root, legal, config, probe, *, audit=False, deadline=None):
     return selected, fallback, rows, calls
 
 
-def search(live, worker, history, config, rng, *, deadline=None, partition_root=None, audit_safety=False):
+def simulate_iteration(worker, root, root_legal, config, rng, times, counts, partition_root):
+    """Follow one UCT path and evaluate its suffix before the parent backs it up."""
+    env = worker.env
+    start = perf_counter()
+    evaluator = RouteCost(env)
+    times["validation"] += perf_counter() - start
+    node = root
+    tree_actions = []
+    terminal = None
+    first_terminal = None
+    all_steps = 0
+    safety = FrontTtc()
+    counts["future_calls"] += 1
+    for depth in range(config.horizon_macros):
+        advance_started = perf_counter()
+        legal = root_legal if depth == 0 and partition_root is not None else legal_actions(env, config.action_order)
+        times["rollout"] += perf_counter() - advance_started
+        start = perf_counter()
+        action, expanded = select_action(node, legal, config)
+        child = node.children.get(action, Node()) if expanded else node.children[action]
+        tree_actions.append(action)
+        times["tree"] += perf_counter() - start
+        start = perf_counter()
+        steps, terminal = advance_macro(worker, action, safety=safety)
+        if depth == 0:
+            first_terminal = terminal
+        all_steps += steps
+        counts["predicted_steps"] += steps
+        times["rollout"] += perf_counter() - start
+        node = child
+        if terminal or expanded:
+            break
+    tree_steps = all_steps
+    rollout_macros = 0
+    start = perf_counter()
+    for _ in range(len(tree_actions), config.horizon_macros):
+        if terminal:
+            break
+        legal = legal_actions(env, config.action_order)
+        action = (rng.choice(legal) if config.rollout == "random"
+                  else following_rollout_action(env, legal, evaluator, config))
+        steps, terminal = advance_macro(worker, action, safety=safety)
+        all_steps += steps
+        counts["predicted_steps"] += steps
+        rollout_macros += 1
+    value, breakdown = evaluator.evaluate(env, all_steps * DT, terminal, config)
+    outcome = terminal["reason"] if terminal else "Horizon"
+    if config.ttc_exposure:
+        adjusted = safety.adjust(value, outcome)
+        breakdown = dict(**breakdown, unpenalized_value=value, ttc_penalty=value-adjusted)
+        value = adjusted
+    times["rollout"] += perf_counter() - start
+    sample = dict(root_action=tree_actions[0], tree_actions=tree_actions, tree_depth=len(tree_actions),
+                  tree_steps=tree_steps, rollout_macros=rollout_macros, rollout_steps=all_steps - tree_steps,
+                  random_macros=rollout_macros if config.rollout == "random" else 0,
+                  random_steps=all_steps - tree_steps if config.rollout == "random" else 0,
+                  predicted_steps=all_steps, outcome=outcome, value=value,
+                  first_macro_terminal=first_terminal, terminal=terminal, front_ttc=asdict(safety))
+    return sample, breakdown
+
+
+def search(live, worker, history, config, rng, *, deadline=None, partition_root=None, audit_safety=False, fork=None):
     """A new tree per real decision. Only the caller applies the selected action."""
     started = perf_counter()
+    if fork is not None and (fork.live.env is not live or worker is not None or partition_root is not None
+                             or config != SearchConfig.driving_variant("v3-b")):
+        raise ValueError("Fork search requires the live collector and frozen serial V3-B settings")
     root = Node()
     if partition_root is None:
         root_legal = legal_actions(live, config.action_order)
@@ -534,87 +604,51 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
     expired = False
     error = None
     times["validation"] = perf_counter() - started
+
+    def fork_iteration(collector):
+        child_times, child_counts = Counter(), Counter()
+        sample, breakdown = simulate_iteration(collector, root, root_legal, config, rng, child_times, child_counts, None)
+        return sample, breakdown, child_times, child_counts
+
     try:
         for _ in range(0 if preterminal else config.iterations):
             if deadline is not None and perf_counter() >= deadline:
                 expired = True
                 break
-            # A pending training transition belongs only to its discarded rollout.
-            worker = restore_root(worker, live, history, expected, times, counts)
-            env = worker.env
+            if fork is None:
+                worker = restore_root(worker, live, history, expected, times, counts)
+                sample, breakdown = simulate_iteration(worker, root, root_legal, config, rng, times, counts, partition_root)
+            else:
+                sample, breakdown, child_times, child_counts = fork.run(fork_iteration, deadline)
+                times.update(child_times)
+                counts.update(child_counts)
             start = perf_counter()
-            evaluator = RouteCost(env)
-            times["validation"] += perf_counter() - start
-            node = root
-            tree_path = []
-            terminal = None
-            first_terminal = None
-            all_steps = 0
-            safety = FrontTtc()
-            counts["future_calls"] += 1
-            for depth in range(config.horizon_macros):
-                advance_started = perf_counter()
-                legal = root_legal if depth == 0 and partition_root is not None else legal_actions(env, config.action_order)
-                times["rollout"] += perf_counter() - advance_started
-                start = perf_counter()
-                action, expanded = select_action(node, legal, config)
-                child = node.children.get(action, Node()) if expanded else node.children[action]
-                tree_path.append((node, action, child))
-                times["tree"] += perf_counter() - start
-                start = perf_counter()
-                steps, terminal = advance_macro(worker, action, safety=safety)
-                if depth == 0:
-                    first_terminal = terminal
-                all_steps += steps
-                counts["predicted_steps"] += steps
-                times["rollout"] += perf_counter() - start
-                node = child
-                if terminal or expanded:
-                    break
-            counts["depth"] = max(counts["depth"], len(tree_path))
-            tree_steps = all_steps
-            rollout_macros = 0
-            start = perf_counter()
-            for _ in range(len(tree_path), config.horizon_macros):
-                if terminal:
-                    break
-                legal = legal_actions(env, config.action_order)
-                action = (rng.choice(legal) if config.rollout == "random"
-                          else following_rollout_action(env, legal, evaluator, config))
-                steps, terminal = advance_macro(worker, action, safety=safety)
-                all_steps += steps
-                counts["predicted_steps"] += steps
-                rollout_macros += 1
-            value, breakdown = evaluator.evaluate(env, all_steps * DT, terminal, config)
-            outcome = terminal["reason"] if terminal else "Horizon"
-            if config.ttc_exposure:
-                adjusted = safety.adjust(value, outcome)
-                breakdown = dict(**breakdown, unpenalized_value=value, ttc_penalty=value-adjusted)
-                value = adjusted
-            times["rollout"] += perf_counter() - start
-            start = perf_counter()
+            tree_actions = sample["tree_actions"]
+            counts["depth"] = max(counts["depth"], len(tree_actions))
+            value, outcome = sample["value"], sample["outcome"]
             root.update(value, outcome)
-            for parent, action, child in tree_path:
-                parent.children[action] = child
-                child.update(value, outcome)
-            first = tree_path[0][2]
-            random_macros = rollout_macros if config.rollout == "random" else 0
-            samples.append(dict(root_action=tree_path[0][1], tree_depth=len(tree_path), tree_steps=tree_steps,
-                                rollout_macros=rollout_macros, rollout_steps=all_steps - tree_steps,
-                                random_macros=random_macros,
-                                random_steps=all_steps - tree_steps if random_macros else 0,
-                                predicted_steps=all_steps, outcome=outcome, value=value,
-                                first_macro_terminal=first_terminal, terminal=terminal, front_ttc=asdict(safety)))
+            node = root
+            for action in tree_actions:
+                if action not in node.children:
+                    node.children[action] = Node()
+                node = node.children[action]
+                node.update(value, outcome)
+            first = root.children[tree_actions[0]]
+            samples.append(sample)
             first.last_breakdown = dict(value=value, **breakdown)
+            first_terminal = sample["first_macro_terminal"]
             if first_terminal and first_terminal["reason"] in TERMINAL_FAILURES:
                 first.first_macro_failures[first_terminal["reason"]] += 1
                 first.first_failure = first_terminal
             elif outcome in TERMINAL_FAILURES:
                 first.later_failures[outcome] += 1
             times["tree"] += perf_counter() - start
+    except ForkDeadline:
+        expired = True
     except (TraCIException, FatalTraCIError, OSError, RuntimeError) as exc:
         error = f"{type(exc).__name__}: {exc}"
-        worker.env.close()
+        if worker is not None:
+            worker.env.close()
     expired |= deadline is not None and perf_counter() >= deadline
     backup_rows = None
     backup_report = None
@@ -625,11 +659,20 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
 
         def probe(action, backup):
             probe_start = perf_counter()
-            restored = restore_root(worker, live, history, expected, backup_times, backup_counts)
-            start = perf_counter()
-            backup_counts["future_calls"] += 1
-            evidence = probe_backup(restored, action, backup, config.backup, deadline)
-            backup_times["rollout"] += perf_counter() - start
+
+            def evaluate(collector):
+                start = perf_counter()
+                result = probe_backup(collector, action, backup, config.backup, deadline)
+                return result, perf_counter() - start
+
+            if fork is None:
+                restored = restore_root(worker, live, history, expected, backup_times, backup_counts)
+                backup_counts["future_calls"] += 1
+                evidence, elapsed = evaluate(restored)
+            else:
+                backup_counts["future_calls"] += 1
+                evidence, elapsed = fork.run(evaluate, deadline)
+            backup_times["rollout"] += elapsed
             backup_counts["predicted_steps"] += evidence["first_steps"] + evidence["backup_steps"]
             probe_seconds.append(perf_counter() - probe_start)
             return evidence
@@ -638,9 +681,12 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
         try:
             action, fallback, backup_rows, calls = safety_root(root, root_legal, config, probe,
                                                               audit=audit_safety, deadline=deadline)
+        except ForkDeadline:
+            expired = True
         except (TraCIException, FatalTraCIError, OSError, RuntimeError) as exc:
             error = f"{type(exc).__name__}: {exc}"
-            worker.env.close()
+            if worker is not None:
+                worker.env.close()
         backup_report = dict(decision_probes=calls, audit=audit_safety, seconds=perf_counter() - backup_start,
                              decision_probe_seconds=None if calls is None else sum(probe_seconds[:calls]),
                              audit_probe_seconds=None if calls is None else sum(probe_seconds[calls:]),
@@ -671,16 +717,19 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
     return action, dict(iterations=root.visits, requested_iterations=config.iterations, fallback=fallback, error=error,
                         computation_limit=expired, depth=counts["depth"], legal_count=len(root_legal),
                         **({"backup_safety": backup_report} if config.backup is not None else {}),
+                        **({"fork": fork.metrics()} if fork is not None else {}),
                         unvisited=unvisited, first_expansion_order=list(root.children), simulations=samples,
                         **{key: counts[key] for key in SEARCH_COUNTS},
                         **{f"{key}_seconds": times[key] for key in SEARCH_TIMES},
                         seconds=perf_counter() - started, actions=actions)
 
 
-def make_worker(config, route_hash, binary, folder, *, reload=False, lateral_recovery=False, driving_evaluation=None):
+def make_worker(config, route_hash, binary, folder, *, reload=False, lateral_recovery=False, driving_evaluation=None,
+                libsumo=False):
     env = J2ImplicitRewardEnv(config, binary, folder, route_sha256=route_hash, lateral_recovery=lateral_recovery,
                               driving_evaluation=driving_evaluation)
     env.j2_world.reload_on_reset = reload
+    env.j2_world.use_libsumo = libsumo
     # Hashed inputs keep the same XML parsing options when TraCI reloads SUMO.
     env.j2_world.skip_schema_validation = True
     return J2Collector(env)
@@ -697,20 +746,22 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                 lateral_recovery=False, search_workers=1, driving_evaluation=False):
     if search_workers != 1 and (settings.backup is not None or settings.root_selection != "visits"):
         raise ValueError("V3 driving variants require serial search")
+    use_fork = backend == "fork"
+    if use_fork and settings != SearchConfig.driving_variant("v3-b"):
+        raise ValueError("Fork episodes require frozen serial V3-B settings")
     start = perf_counter()
     deadline = None if wall_limit is None else start + wall_limit
     driving = DrivingEvaluation(folder / "driving") if driving_evaluation else None
     live = make_worker(config, route_hash, binary, folder / "live", lateral_recovery=lateral_recovery,
-                       driving_evaluation=driving)
+                       driving_evaluation=driving, libsumo=use_fork)
     env = live.env
-    if search_workers == 1:
+    worker = parallel = None
+    if not use_fork and search_workers == 1:
         worker = make_worker(config, route_hash, binary, folder / "search", reload=backend == "reload",
                              lateral_recovery=lateral_recovery)
-        parallel = None
-    else:
+    elif not use_fork:
         from src.j2_mcts_parallel import ParallelSearch
 
-        worker = None
         parallel = ParallelSearch(config, route_hash, binary, folder / "search", search_workers,
                                   reload=backend == "reload", lateral_recovery=lateral_recovery)
     runtime = env.j2_world.runtime
@@ -742,7 +793,8 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                     computation_cutoff = True
                     break
                 if parallel is None:
-                    action, row = search(env, worker, history, settings, rng, deadline=deadline)
+                    fork = ForkRollouts(live, folder) if use_fork else None
+                    action, row = search(env, worker, history, settings, rng, deadline=deadline, fork=fork)
                 else:
                     action, row = parallel.search(env, history, settings, rng, deadline=deadline)
                 decision = dict(step=env.active_steps[EGO], time_s=sim.getTime(),
@@ -775,14 +827,15 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
         record = {}
     finally:
         try:
-            if parallel is None:
+            if worker is not None:
                 worker.env.close()
-            else:
+            if parallel is not None:
                 parallel.close()
         finally:
             env.close()
     prediction_times = sorted(r["seconds"] for r in decisions)
-    timings = dict(median_s=median(prediction_times), p95_s=prediction_times[ceil(len(prediction_times) * .95) - 1],
+    timings = dict(mean_s=mean(prediction_times), median_s=median(prediction_times),
+                   p95_s=prediction_times[ceil(len(prediction_times) * .95) - 1],
                    max_s=prediction_times[-1]) if prediction_times else {}
     timings.update({key: sum(row[key] for row in decisions) for key in (
         *(f"{kind}_seconds" for kind in SEARCH_TIMES), "execution_seconds",
@@ -814,6 +867,19 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                   all_root_actions_visited=sum(not r["unvisited"] for r in decisions),
                   **{key: sum(r[key] for r in decisions) for key in SEARCH_COUNTS}, action_metrics=record,
                   **safety_summary)
+    if use_fork:
+        from resource import RUSAGE_SELF, getrusage
+
+        records = [decision["fork"] for decision in decisions]
+        fork_stats = {name: sum(row[name] for row in records) for name in ("started", "reaped", "failed")}
+        fork_stats.update(child_peak_rss_kib=max((row["child_peak_rss_kib"] for row in records), default=0),
+                          parent_peak_rss_kib=getrusage(RUSAGE_SELF).ru_maxrss)
+        for key in ("ready_seconds", "overhead_seconds"):
+            values = sorted(value for row in records for value in row[key])
+            if values:
+                fork_stats[key] = dict(mean=mean(values), p50=median(values),
+                                       p95=values[ceil(len(values) * .95) - 1], max=values[-1])
+        result["fork"] = fork_stats
     write_json(folder / "summary.json", result)
     return result
 
@@ -919,8 +985,8 @@ def main():
     parser.add_argument("--search-seed", type=int, default=42)
     parser.add_argument("--traffic-index", type=Path, help="Archived manifest, default: TRAFFIC/input-index.json.")
     parser.add_argument("--source-commit", help="Full Git SHA for an archived source tree without Git metadata.")
-    parser.add_argument("--replay-backend", choices=("fresh", "reload"),
-                        help="Reset replay, either with a fresh search process or a full in-process TraCI reload.")
+    parser.add_argument("--replay-backend", choices=("fresh", "reload", "fork"),
+                        help="Use TraCI history replay, or a Linux Libsumo fork for each serial V3-B branch.")
     parser.add_argument("--profile", action="store_true",
                         help="Measure three reference states on a development seed; no driving outcome evaluation.")
     parser.add_argument("--profile-iterations", type=int, nargs=3, metavar=("FOLLOWING", "MOVING", "EXIT"))
@@ -935,6 +1001,9 @@ def main():
                        horizon_macros=args.horizon_macros, rollout=args.rollout or preset.rollout,
                        ttc_exposure=args.ttc_exposure)
     backend = args.replay_backend or ("reload" if args.variant else "fresh")
+    if backend == "fork" and (args.variant != "v3-b" or args.profile or args.search_workers != 1
+                              or settings != SearchConfig.driving_variant("v3-b")):
+        parser.error("Fork requires the frozen --variant v3-b settings and one search worker")
     lateral_recovery = args.lateral_recovery or args.variant is not None
     index_file = args.traffic_index or args.traffic / "input-index.json"
     index = json.loads(index_file.read_text())
