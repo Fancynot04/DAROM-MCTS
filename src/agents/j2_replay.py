@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from copy import deepcopy
 
 import numpy as np
-import torch
 
 from src.envs.j2_observation import ACTOR_DIM, CRITIC_DIM, J2ObservationSnapshot
 
@@ -77,6 +76,8 @@ class J2Replay:
         self.size = min(self.size + 1, self.capacity)
 
     def state_dict(self):
+        import torch
+
         # Save occupied physical slots in place, including the write cursor after wraparound.
         return {"version": 1, "capacity": self.capacity, "size": self.size, "position": self.position,
                 "lateral_count": self.lateral_count, "rng": deepcopy(self.rng.bit_generator.state),
@@ -103,6 +104,8 @@ class J2Replay:
         self.size, self.position, self.lateral_count = size, position, lateral_count
 
     def sample(self, batch_size, device, *, return_indices=False):
+        import torch
+
         if not 0 < batch_size <= self.size:
             raise ValueError("Not enough J2 replay transitions")
         indices = self.rng.integers(self.size, size=batch_size)
