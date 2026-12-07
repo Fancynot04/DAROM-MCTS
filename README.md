@@ -10,7 +10,7 @@ DAROM-MCTS 使用蒙特卡洛树搜索（MCTS）控制 SUMO 中的单辆 Ego。�
 | `--variant v3-b` | 沿用 V2 的访问次数优先排序，实施动作前单独推演候选及其后续制动保持轨迹。 |
 | `--variant v3-c` | 在 V3-B 的基础上加入 `−5 m/s²` 纵向候选，并允许同等强度的后备制动。 |
 
-三个变体默认每个根节点执行 20 次 UCT 推演，时域为 12 个宏步（6 秒），使用确定性跟驰与出口准备策略补全推演。每个宏步由五个 0.1 秒仿真步组成，持续提交纵向动作，并在第一步提交横向意图。所有 V3 变体使用串行搜索，`--variant v2` 可用于基线对照。
+三个变体默认每个根节点执行 20 次 UCT 推演，时域为 12 个宏步（6 秒），使用确定性跟驰与出口准备策略补全推演。每个宏步由五个 0.1 秒仿真步组成，持续提交纵向动作，并在第一步提交横向意图。V3 变体默认使用串行搜索，`--variant v2` 可用于基线对照。
 
 V3-B/C 每个根节点最多额外检查六条轨迹，每条后备最多推演 8 秒。检查依据包括实际制动减速度、沿途净间隙、端点停车余量和横向稳定性。检查结果区分可行、不可行和证据不足。缺少可行证据时，控制器按推演结果执行风险最小化动作。后备检查的适用范围限于仿真中的观测和模型假设。
 
@@ -52,6 +52,21 @@ python -B -m src.j2_mcts \
 ```
 
 `--output` 须指向新目录。完整驾驶可省略 `--max-decisions`，并按需用 `--max-wall-seconds` 限制单回合计算时间。正式保留集的 `--formal-all` 要求完整的 Medium 22001–22050 清单和逐种子输入。
+
+## V3-B 预测时域实验
+
+使用 Linux、SUMO 1.18.0 及同版本 Libsumo Python binding，指定 `--replay-backend fork`。V3-B 的基础搜索支持 12、6、4、2 个宏步，分别对应 6、3、2、1 秒和 60、30、20、10 步基础推演上限。15 个联合动作、V1 评分、跟驰与出口准备策略及真实驾驶协议沿用 Fork/COW 冻结版本。后备检查仍先执行 0.5 秒候选动作，再最多推演 16 个宏步（8 秒）的制动保持轨迹。正式种子使用 6 秒、20 次串行搜索。
+
+```bash
+python -B -m src.j2_mcts \
+  --variant v3-b --replay-backend fork \
+  --traffic /path/to/development-archive \
+  --sumo-binary /path/to/sumo-1.18.0 \
+  --seed 44001 --search-seed 42 --driving-evaluation \
+  --horizon-macros 6 --iterations 20 --output outputs/v3b-3s-44001
+```
+
+独立的实时性对照使用 `--iterations 5 --fork-workers 8`。它按原顺序并发执行独立的候选首次访问，最多同时执行 5 条基础推演。存在后续依赖时沿用串行 UCT，后备检查保持串行。该配置的 `decisions.jsonl` 记录 `submitted_wall_s`（从决策开始到首个真实控制提交）和 `macro_wall_s`（含实际宏步执行）。
 
 ## 结果文件
 
