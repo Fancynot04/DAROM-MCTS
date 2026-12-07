@@ -140,6 +140,15 @@ class SearchConfig:
         }}
 
 
+FORK_HORIZON_MACROS = (12, 6, 4, 2)
+
+
+def supports_fork_config(config):
+    baseline = SearchConfig.driving_variant("v3-b")
+    return config.horizon_macros in FORK_HORIZON_MACROS and config == replace(
+        baseline, horizon_macros=config.horizon_macros)
+
+
 @dataclass
 class Node:
     visits: int = 0
@@ -583,7 +592,7 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
     """A new tree per real decision. Only the caller applies the selected action."""
     started = perf_counter()
     if fork is not None and (fork.live.env is not live or worker is not None or partition_root is not None
-                             or config != SearchConfig.driving_variant("v3-b")):
+                             or not supports_fork_config(config)):
         raise ValueError("Fork search requires the live collector and frozen serial V3-B settings")
     root = Node()
     if partition_root is None:
@@ -747,7 +756,7 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
     if search_workers != 1 and (settings.backup is not None or settings.root_selection != "visits"):
         raise ValueError("V3 driving variants require serial search")
     use_fork = backend == "fork"
-    if use_fork and settings != SearchConfig.driving_variant("v3-b"):
+    if use_fork and not supports_fork_config(settings):
         raise ValueError("Fork episodes require frozen serial V3-B settings")
     start = perf_counter()
     deadline = None if wall_limit is None else start + wall_limit
@@ -1002,8 +1011,8 @@ def main():
                        ttc_exposure=args.ttc_exposure)
     backend = args.replay_backend or ("reload" if args.variant else "fresh")
     if backend == "fork" and (args.variant != "v3-b" or args.profile or args.search_workers != 1
-                              or settings != SearchConfig.driving_variant("v3-b")):
-        parser.error("Fork requires the frozen --variant v3-b settings and one search worker")
+                              or not supports_fork_config(settings)):
+        parser.error("Fork requires V3-B, one search worker and a 6, 3, 2 or 1 second basic horizon")
     lateral_recovery = args.lateral_recovery or args.variant is not None
     index_file = args.traffic_index or args.traffic / "input-index.json"
     index = json.loads(index_file.read_text())
@@ -1012,7 +1021,8 @@ def main():
     seeds = tuple(args.seed) if args.seed else FORMAL_SEEDS
     formal = any(seed in FORMAL_SEEDS for seed in seeds)
     if formal and (index["eval_seeds"] != list(FORMAL_SEEDS) or any(s not in FORMAL_SEEDS for s in seeds)
-                   or args.max_decisions is not None or args.profile):
+                   or args.max_decisions is not None or args.profile
+                   or (backend == "fork" and settings != preset)):
         parser.error("Formal seeds require the frozen holdout manifest and the natural task time limit")
     development_seeds = set(DEV_SEEDS) | (set(index.get("eval_seeds", ())) if args.variant and not formal else set())
     if not formal and not set(seeds) <= development_seeds:
