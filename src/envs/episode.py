@@ -697,6 +697,9 @@ class DrivingEpisode:
                 control = controller.apply_action(
                     actions[ego_id], active_lane_change=active_change, active_step=self.active_steps[ego_id],
                 )
+                submitted = getattr(self, "_action_submitted", None)
+                if submitted is not None:
+                    submitted(ego_id)
                 if execution is not None:
                     control_intents[ego_id] = dict(
                         active_step=self.active_steps[ego_id], time=sim.getTime(),

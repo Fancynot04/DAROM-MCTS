@@ -1,4 +1,4 @@
-"""Linux process isolation for serial branches of a live Libsumo episode."""
+"""Linux process isolation for branches of a live Libsumo episode."""
 
 import argparse
 import os
@@ -88,6 +88,8 @@ class ForkRollouts:
         self.child_peak_rss_kib = 0
         self.ready_seconds = []
         self.overhead_seconds = []
+        self.batch_count = 0
+        self.peak_inflight = 0
 
     def run(self, evaluate, deadline):
         require_single_thread()
@@ -141,6 +143,88 @@ class ForkRollouts:
         self.overhead_seconds.append(perf_counter() - started - evaluated)
         return result
 
+    def run_many(self, evaluations, deadline):
+        """Fork independent evaluations and return results in submission order."""
+        evaluations = tuple(evaluations)
+        if not 1 <= len(evaluations) <= 8:
+            raise ValueError("Expected one to eight independent evaluations")
+        if len(evaluations) == 1:
+            return [self.run(evaluations[0], deadline)]
+        require_single_thread()
+        if self.writers is None:
+            self.writers = episode_writers(self.directory)
+        self.batch_count += 1
+        # The parent drains all pipes as they become readable, including large results.
+        pending = {}
+        results = [None] * len(evaluations)
+        try:
+            for index, evaluate in enumerate(evaluations):
+                if deadline is not None and perf_counter() >= deadline:
+                    raise ForkDeadline("Episode deadline expired while starting a fork batch")
+                read_fd, write_fd = os.pipe()
+                started = perf_counter()
+                try:
+                    pid = os.fork()
+                except BaseException:
+                    os.close(read_fd)
+                    os.close(write_fd)
+                    raise
+                if pid == 0:
+                    try:
+                        for fd in (*pending, read_fd):
+                            os.close(fd)
+                        self._child(write_fd, evaluate)
+                    finally:
+                        os._exit(1)
+                pending[read_fd] = (pid, started, index, bytearray())
+                self.started += 1
+                self.peak_inflight = max(self.peak_inflight, len(pending))
+                os.close(write_fd)
+            while pending:
+                remaining = None if deadline is None else deadline - perf_counter()
+                if remaining is not None and remaining <= 0:
+                    raise ForkDeadline("Episode deadline expired while waiting for a fork batch")
+                readable, _, _ = select.select(list(pending), [], [], remaining)
+                if not readable:
+                    raise ForkDeadline("Episode deadline expired while waiting for a fork batch")
+                for fd in readable:
+                    pid, started, index, data = pending[fd]
+                    chunk = os.read(fd, 65536)
+                    if chunk:
+                        data.extend(chunk)
+                        continue
+                    _, status, usage = os.wait4(pid, 0)
+                    self.reaped += 1
+                    self.child_peak_rss_kib = max(self.child_peak_rss_kib, usage.ru_maxrss)
+                    del pending[fd]
+                    os.close(fd)
+                    try:
+                        if not data:
+                            raise RuntimeError(f"Forked branch returned no result (wait status {status})")
+                        result, error, ready, evaluated = pickle.loads(data)
+                        if status != 0 or error:
+                            raise RuntimeError(error or f"Forked branch failed (wait status {status})")
+                    except (ValueError, EOFError, pickle.UnpicklingError, RuntimeError) as exc:
+                        self.failed += 1
+                        raise RuntimeError(f"Forked batch result {index}: {exc}") from exc
+                    results[index] = result
+                    self.ready_seconds.append(ready - started)
+                    self.overhead_seconds.append(perf_counter() - started - evaluated)
+        finally:
+            # Also reap siblings if spawning, evaluation or decoding failed.
+            for pid, _, _, _ in pending.values():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            for fd, (pid, _, _, _) in pending.items():
+                os.close(fd)
+                _, _, usage = os.wait4(pid, 0)
+                self.reaped += 1
+                self.failed += 1
+                self.child_peak_rss_kib = max(self.child_peak_rss_kib, usage.ru_maxrss)
+        return results
+
     def _child(self, write_fd, evaluate):
         ready = perf_counter()
         try:
@@ -169,4 +253,5 @@ class ForkRollouts:
     def metrics(self):
         return dict(started=self.started, reaped=self.reaped, failed=self.failed,
                     child_peak_rss_kib=self.child_peak_rss_kib, ready_seconds=self.ready_seconds,
-                    overhead_seconds=self.overhead_seconds)
+                    overhead_seconds=self.overhead_seconds, batch_count=self.batch_count,
+                    peak_inflight=max(self.peak_inflight, int(self.started > 0)))
