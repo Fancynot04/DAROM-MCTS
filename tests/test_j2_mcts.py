@@ -1,8 +1,11 @@
+from dataclasses import replace
+from random import Random
 from types import SimpleNamespace
 
 import pytest
 
 from src.envs.control import parse_action
+from src import j2_mcts as mcts
 from src.j2_mcts import FALLBACK, Node, SearchConfig, advance_macro, safety_root, select_root
 from src.j2_mcts_safety import BrakingMotion, FEASIBLE, INFEASIBLE, INSUFFICIENT, maximum_closure
 
@@ -17,6 +20,74 @@ def test_bounded_cost_ranks_arrival_above_reachable_and_failed_rollouts():
     ]
     assert scores == pytest.approx([.994, .4463703704, .3676203704, -1.])
     assert all(a > b for a, b in zip(scores, scores[1:]))
+
+
+@pytest.mark.parametrize(("legal_count", "waves"), ((1, []), (5, [5]), (9, [8]), (15, [8, 7])))
+@pytest.mark.parametrize("ttc_exposure", (False, True))
+def test_frozen_v3b_parallel_first_visits_keep_order_and_uct_values(monkeypatch, legal_count, waves, ttc_exposure):
+    legal = mcts.ACTION_ORDER[:legal_count]
+    env = SimpleNamespace(active_steps={mcts.EGO: 0}, has_pre_action_missed_exit=lambda: False)
+    monkeypatch.setattr(mcts, "legal_actions", lambda *_: legal)
+    monkeypatch.setattr(mcts, "root_state", lambda _: "root")
+    monkeypatch.setattr(mcts, "probe_backup", lambda *args: evidence(FEASIBLE, args[2]))
+
+    def simulate(_collector, root, _legal, cfg, _rng, _times, counts, _partition, *, first=None):
+        if first is None:
+            action, expanded = mcts.select_action(root, legal, cfg)
+        else:
+            assert first not in root.children
+            action, expanded = first, True
+        actions = [action] if expanded else [action, legal[-1]]
+        counts["future_calls"] += 1
+        return dict(tree_actions=actions, value=float(legal.index(action)), outcome="Horizon",
+                    first_macro_terminal=None), {}
+
+    monkeypatch.setattr(mcts, "simulate_iteration", simulate)
+
+    class InlineFork:
+        def __init__(self):
+            self.live = SimpleNamespace(env=env)
+            self.waves = []
+
+        def run(self, evaluate, _deadline):
+            return evaluate(self.live)
+
+        def run_many(self, evaluations, _deadline):
+            self.waves.append(len(evaluations))
+            return list(reversed([evaluate(self.live) for evaluate in reversed(evaluations)]))
+
+        def metrics(self):
+            return {}
+
+    cfg = replace(SearchConfig.driving_variant("v3-b"), ttc_exposure=ttc_exposure)
+    before, serial = mcts.search(env, None, [], cfg, Random(42), fork=InlineFork())
+    worker = InlineFork()
+    after, parallel = mcts.search(env, None, [], cfg, Random(42), fork=worker, fork_workers=8)
+    assert before == after
+    assert worker.waves == waves
+    assert parallel["root_batch"]["completed_trials"] == sum(waves)
+    for key in ("iterations", "first_expansion_order", "simulations", "actions", "depth", "fallback", "error"):
+        assert serial[key] == parallel[key]
+
+
+def test_ttc_exposure_is_opt_in_and_caps_the_rollout_penalty():
+    baseline = SearchConfig.driving_variant("v3-b")
+    assert not baseline.ttc_exposure
+    assert baseline.manifest()["safety_parameters"] is None
+    config = replace(baseline, ttc_exposure=True)
+    assert config.manifest()["safety_parameters"] == dict(threshold_s=1.5, scale_s=1., max_penalty=.04)
+    assert not mcts.supports_fork_config(replace(config, rollout="random"), 8)
+
+    front = mcts.FrontTtc()
+    for ttc in (None, 1.5, .75, .75):
+        front.observe(ttc)
+    assert front.measured_steps == 3
+    assert front.below_threshold_steps == 2
+    assert front.adjust(.5, "Horizon") == pytest.approx(.496)
+    for _ in range(12):
+        front.observe(0.)
+    assert front.adjust(.5, "Horizon") == pytest.approx(.46)
+    assert front.adjust(-1., "Collision") == -1.
 
 
 def test_root_filters_only_hard_failures_proven_inside_the_first_macro():

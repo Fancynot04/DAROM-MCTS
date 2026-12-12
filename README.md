@@ -66,7 +66,23 @@ python -B -m src.j2_mcts \
   --horizon-macros 6 --iterations 20 --output outputs/v3b-3s-44001
 ```
 
-独立的实时性对照使用 `--iterations 5 --fork-workers 8`。它按原顺序并发执行独立的候选首次访问，最多同时执行 5 条基础推演。存在后续依赖时沿用串行 UCT，后备检查保持串行。该配置的 `decisions.jsonl` 记录 `submitted_wall_s`（从决策开始到首个真实控制提交）和 `macro_wall_s`（含实际宏步执行）。
+原生 V3-B 用 `--horizon-macros 12 --iterations 20 --fork-workers 8` 启用根节点并行。按合法动作原顺序将独立首访分成最多 8 路的批次，父进程按原顺序提交结果；后续依赖访问次数和分数的 UCT 与后备检查仍串行。用 `--fork-workers 1` 在相同配置下运行串行对照。原有 `--iterations 5 --fork-workers 8` 开发对照仍支持。Fork 模式的 `decisions.jsonl` 记录 `submitted_wall_s`（从决策开始到首个真实控制提交）和 `macro_wall_s`（含实际宏步执行）。
+
+开发种子可加 `--ttc-exposure` 启用既有前车 TTC 暴露惩罚，与 `--fork-workers 1` 或 `--fork-workers 8` 配合使用。惩罚在推演回报中，对每个可测且 TTC 小于 1.5 秒的物理步累加 `0.1 × (1 − TTC / 1.5)`，总扣分为 `0.04 × min(1, 累积暴露)`。该开关默认关闭。硬失败回报与原有后备安全检查保持原样。
+
+### V3-B 并行与 TTC 基线
+
+闭环对照采用 6 秒时域、20 次推演、最多 8 路独立首访和前车 TTC 暴露惩罚。以下命令使用包含种子 48121 的 Medium 输入归档。
+
+```bash
+python -B -m src.j2_mcts \
+  --variant v3-b --replay-backend fork \
+  --traffic /path/to/development-archive \
+  --sumo-binary /path/to/sumo-1.18.0 \
+  --seed 48121 --search-seed 42 --driving-evaluation \
+  --horizon-macros 12 --iterations 20 --fork-workers 8 --ttc-exposure \
+  --output outputs/v3b-parallel-ttc-48121
+```
 
 ## 结果文件
 

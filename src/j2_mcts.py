@@ -144,11 +144,15 @@ FORK_HORIZON_MACROS = (12, 6, 4, 2)
 
 
 def supports_fork_config(config, fork_workers):
-    baseline = SearchConfig.driving_variant("v3-b")
-    # Five trials can use at most five concurrent first visits.
-    valid_budget = config.iterations == 5 if fork_workers == 8 else config.iterations in (5, 20)
-    return valid_budget and config.horizon_macros in FORK_HORIZON_MACROS and config == replace(
-        baseline, horizon_macros=config.horizon_macros, iterations=config.iterations)
+    baseline = replace(SearchConfig.driving_variant("v3-b"), ttc_exposure=config.ttc_exposure)
+    if fork_workers not in (1, 8):
+        return False
+    if config == baseline:
+        return True
+    if (config.horizon_macros not in FORK_HORIZON_MACROS
+            or config.iterations not in ((5, 20) if fork_workers == 1 else (5,))):
+        return False
+    return config == replace(baseline, horizon_macros=config.horizon_macros, iterations=config.iterations)
 
 
 @dataclass
@@ -639,18 +643,21 @@ def search(live, worker, history, config, rng, *, deadline=None, partition_root=
             return
         if fork_workers > 1:
             first_actions = root_legal[:config.iterations]
-            evaluations = [lambda collector, action=action: fork_iteration(collector, action)
-                           for action in first_actions]
-            start = perf_counter()
-            results = fork.run_many(evaluations, deadline)
-            batch_seconds = perf_counter() - start
-            batch_trials = len(results)
-            for (sample, breakdown, child_times, child_counts), action in zip(results, first_actions, strict=True):
-                if sample["tree_actions"] != [action]:
-                    raise RuntimeError("A parallel first visit attempted a dependent UCT step")
-                times.update(child_times)
-                counts.update(child_counts)
-                yield sample, breakdown
+            for offset in range(0, len(first_actions), fork_workers):
+                wave = first_actions[offset:offset + fork_workers]
+                if len(wave) == 1:
+                    break
+                evaluations = [lambda collector, action=action: fork_iteration(collector, action) for action in wave]
+                start = perf_counter()
+                results = fork.run_many(evaluations, deadline)
+                batch_seconds += perf_counter() - start
+                batch_trials += len(results)
+                for (sample, breakdown, child_times, child_counts), action in zip(results, wave, strict=True):
+                    if sample["tree_actions"] != [action]:
+                        raise RuntimeError("A parallel first visit attempted a dependent UCT step")
+                    times.update(child_times)
+                    counts.update(child_counts)
+                    yield sample, breakdown
         for _ in range(batch_trials, config.iterations):
             if deadline is not None and perf_counter() >= deadline:
                 raise ForkDeadline("Episode deadline expired before a basic trial")
@@ -854,15 +861,15 @@ def run_episode(config, route_hash, binary, folder, settings, search_seed, cutof
                         if ego_id == EGO and submitted_wall_s is None:
                             submitted_wall_s = perf_counter() - decision_start
 
-                    if settings.iterations == 5 and use_fork:
+                    if use_fork:
                         env._action_submitted = submitted
                     try:
                         _, term = advance_macro(live, action, history=history, timing=timing,
                                                 write_step=lambda data: jsonl(steps, normalize_ids(data, namespace)))
                     finally:
-                        if settings.iterations == 5 and use_fork:
+                        if use_fork:
                             env._action_submitted = None
-                if settings.iterations == 5 and use_fork:
+                if use_fork:
                     decision.update(submitted_wall_s=submitted_wall_s,
                                     macro_wall_s=perf_counter() - decision_start)
                 decision.update(timing, terminal=term, applied=action is not None)
@@ -1042,10 +1049,10 @@ def main():
     parser.add_argument("--search-workers", type=int, choices=(1, 2), default=1,
                         help="Use serial UCT or two independent UCT trees over disjoint root actions.")
     parser.add_argument("--ttc-exposure", action="store_true",
-                        help="Penalize accumulated short front TTC within the simulated trajectory.")
+                        help="Penalize accumulated short front TTC within the simulated trajectory (off by default).")
     parser.add_argument("--max-decisions", type=int, help="Stop after a short diagnostic, for development seeds only.")
     parser.add_argument("--fork-workers", type=int, choices=(1, 8), default=1,
-                        help="Batch independent first visits only, with five development trials.")
+                        help="Batch independent first visits for frozen V3-B or five development trials.")
     parser.add_argument("--search-seed", type=int, default=42)
     parser.add_argument("--traffic-index", type=Path, help="Archived manifest, default: TRAFFIC/input-index.json.")
     parser.add_argument("--source-commit", help="Full Git SHA for an archived source tree without Git metadata.")
@@ -1067,7 +1074,7 @@ def main():
     backend = args.replay_backend or ("reload" if args.variant else "fresh")
     if backend == "fork" and (args.variant != "v3-b" or args.profile or args.search_workers != 1
                               or not supports_fork_config(settings, args.fork_workers)):
-        parser.error("Fork requires V3-B, a supported horizon and either 20 serial or 5 development trials")
+        parser.error("Fork requires V3-B with frozen settings or a supported development ablation.")
     if args.fork_workers > 1 and backend != "fork":
         parser.error("Parallel first visits require the Fork backend")
     lateral_recovery = args.lateral_recovery or args.variant is not None
@@ -1136,7 +1143,7 @@ def main():
                     max_wall_seconds=args.max_wall_seconds, profile_iterations=profile_iterations if args.profile else None,
                     action_order=settings.action_order, fallback=FALLBACK, macro_steps=MACRO_STEPS, micro_step_s=DT))
     results = []
-    if backend == "fork" and settings.iterations == 5:
+    if backend == "fork":
         write_json(args.output / "parallel-protocol.json", dict(fork_workers=args.fork_workers,
                    latency="search start to first real control submission, including backup checks"))
     for seed, config, route_hash in inputs:
