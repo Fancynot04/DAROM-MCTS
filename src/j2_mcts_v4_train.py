@@ -38,25 +38,34 @@ def examples(folder: Path, contract, stage, parent_hash, c):
         raise ValueError(f"Mixed model, objective, stage or observation contract in {folder}")
     if summary["outcome"] is None:
         return
-    end = Outcome(**summary["outcome"]).value
+    outcome = Outcome(**summary["outcome"])
+    end = outcome.value
     last = -1
     with (folder / "decisions.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
-            if not row["applied"]:
+            value_only = row.get("dead_end", False)
+            if not row["applied"] and not value_only:
                 continue
             t = row["elapsed_s"]
-            if not last < t < summary["duration_s"]:
+            if value_only:
+                if (stage != "collect" or outcome.reason != "DeadEnd" or outcome.arrived
+                        or row["applied"] or row["action"] is not None or row["pi"] is not None
+                        or not last < t == summary["duration_s"]):
+                    raise ValueError("Invalid DeadEnd training record")
+            elif not last < t < summary["duration_s"]:
                 raise ValueError("Invalid time in completed episode")
             last = t
             target = end.earlier(summary["duration_s"] - t)
             obs, legal = row["obs"], row["legal"]
             action, pi = row["action"], row["pi"]
             if (len(obs) != contract.obs_dim or not all(map(isfinite, obs))
-                    or len(legal) != len(ACTION_ORDER) or action not in range(len(legal))
-                    or not legal[action]):
+                    or len(legal) != len(ACTION_ORDER) or not any(legal)
+                    or (not value_only and (action not in range(len(legal)) or not legal[action]))):
                 raise ValueError("Malformed training record")
-            if stage == "expert":
+            if value_only:
+                pi = [0.] * len(legal)  # PolicyValue.losses masks zero-mass rows.
+            elif stage == "expert":
                 pi = [float(i == action and row["verified"]) for i in range(len(legal))]
             elif (not pi or len(pi) != len(legal) or abs(sum(pi) - 1.) > 1e-5
                   or any(not isfinite(p) or p < 0 or (p and not ok) for p, ok in zip(pi, legal))):

@@ -27,7 +27,7 @@ from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
 from src.j2_mcts_v4_train import FitConfig, fit
-from src.j2_mcts_v4_tree import RootNoise, SearchConfig
+from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig
 
 if _affinity is not None:
     restore_affinity(_affinity)
@@ -140,7 +140,11 @@ def drive(live, folder, contract, job, settings, stream, steps):
                 row.update(elapsed_s=elapsed * DT, obs=state.obs, legal=state.legal,
                            fingerprint=state.fingerprint, applied=False)
                 if row["action"] is None:
-                    status = "no_valid_action"
+                    if row.get("dead_end"):
+                        outcome = Outcome("DeadEnd", False, False)
+                        row["boundary_outcome"] = asdict(outcome)
+                    else:
+                        status = "no_valid_action"
                     jsonl(stream, row)
                     break
                 if not state.legal[row["action"]]:
@@ -265,6 +269,7 @@ def collect(base, folder, seeds, index, environments, native=None):
     arrived = sum(bool(r["outcome"] and r["outcome"]["arrived"]) for r in rows)
     collisions = sum(r["metrics"]["collision_frames"] > 0 for r in rows)
     report = dict(seeds=seeds, episodes=len(rows), complete=complete, arrived=arrived,
+                  dead_end_episodes=sum(r["disposition"] == "DeadEnd" for r in rows),
                   arrival_rate=arrived/len(rows), collisions=collisions, collision_rate=collisions/len(rows),
                   dispositions={r["seed"]: r["disposition"] for r in rows},
                   wall_s=wall, complete_per_hour=complete * 3600 / wall, latency=latency(times))

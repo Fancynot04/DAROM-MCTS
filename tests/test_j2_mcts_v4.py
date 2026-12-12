@@ -35,10 +35,10 @@ def test_first_failure_filter_and_no_fallback():
     assert s.decision()["coverage"] == 1.
 
 
-def test_deeper_failure_does_not_reject_ancestor():
+def test_deeper_failure_with_unvisited_sibling_keeps_ancestor():
     s = tree(size=1)
     s.reserve(1)
-    child = node()
+    child = node(2)
     s.complete(1, [5], child=child, value=Value(.8, .1))
     assert s.reserve(2).actions == (0, 0)
     s.complete(2, [5, 2], outcome=Outcome("collision", False, True))
@@ -539,3 +539,86 @@ def test_exit_at_macro_boundary_preserves_labels_without_extra_action(monkeypatc
     assert sample[-1] == (0., 1.)
     with pytest.raises(ValueError, match="pre-action exit"):
         entry.verify_teacher_end(iter([dict(marker, step=6)]), env, Outcome("Missed Exit", False, True), None)
+
+
+@pytest.mark.parametrize("c", [0, 1])
+def test_parallel_proof_continues_to_root_only_after_last_completion(c):
+    s = tree(c=c, size=1)
+    s.reserve(0)
+    s.complete(0, [5], child=node(2), value=Value(0, 1))
+    assert s.reserve(1).actions == (0, 0)
+    assert s.reserve(2).actions == (0, 1)
+    s.complete(2, [5, 1], outcome=Outcome("Collision", False, True))
+    assert not s.root.dead_end and s.pending and not s.reserve(3)
+    s.complete(1, [5, 3], outcome=Outcome("Missed Exit", False, True))
+    row = s.decision()
+    assert row["dead_end"] and row["dead_end_early_stop"]
+    assert row["dead_end_nodes"] == row["dead_end_max_propagation_depth"] == 2
+    assert row["action"] is row["pi"] is None
+    assert not s.reserve(4) and not s.reserved and not s.pending
+    assert s.root.edges[0].w == -3 * c
+
+
+def test_dead_subtree_removed_from_policy_and_future_search():
+    s = tree()
+    a, b, d = s.root.edges.values()
+    a.n, b.n, d.n = 79, 32, 16
+    a.child = node()
+    a.w = 79.
+    assert s.reserve(1).actions == (0, 0)
+    s.complete(1, [5, 2], outcome=Outcome("Emergency Braking", False, True))
+    row = s.decision()
+    assert row["dead_end_removed_visits"] == row["root_stats"][0]["n"] == 80
+    assert row["dead_end_root_actions"] == 1 and not row["dead_end"]
+    assert row["action"] == 1 and row["pi"][:3] == pytest.approx([0, 2/3, 1/3])
+    for search in (s, Search(s.root, s.config)):
+        assert {search.reserve(i).actions for i in (2, 3)} == {(1,), (2,)}
+        search.cancel_all()
+
+
+@pytest.mark.parametrize("reason", ["Timeout", "Stalled", "Arrived"])
+def test_nonhard_terminal_and_budget_do_not_prove_failure(reason):
+    s = tree(size=1, searches=1)
+    s.reserve(0)
+    s.complete(0, [5], outcome=Outcome(reason, reason == "Arrived", False))
+    assert not s.root.dead_end and s.decision()["action"] == 0
+    s = tree(size=2, searches=1)
+    s.reserve(0)
+    s.complete(0, [5], outcome=Outcome("Collision", False, True))
+    assert not s.root.dead_end and s.decision()["pi"] is None
+
+
+@pytest.mark.parametrize("prefix", [0, 1])
+def test_dead_end_value_only_final_state(tmp_path, monkeypatch, prefix):
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+    from src import j2_mcts_v4 as entry
+    from src.j2_mcts_v4_runtime import State
+    from src.j2_mcts_v4_train import examples
+
+    env = NS(j2_world=NS(runtime={}), controllers={"ego": NS(execution=NS(_episode_id="id"))})
+    contract = NS(outcome=lambda *args: None, version="test", obs_dim=1)
+    s = tree(size=1)
+    s.reserve(0)
+    s.complete(0, [1], outcome=Outcome("Collision", False, True))
+    rows = iter([dict(action=0, pi=[1.] + [0.]*14)] * prefix + [s.decision()])
+    monkeypatch.setattr(entry, "episode_writers", lambda _: ())
+    monkeypatch.setattr(entry, "inference", lambda *a: nullcontext(None))
+    monkeypatch.setattr(entry, "capture", lambda *a: State("root", (1.,), (True,) + (False,)*14))
+    monkeypatch.setattr(entry, "plan", lambda *a: (next(rows), None))
+
+    def advance(*args, **kwargs):
+        env._action_submitted("ego")
+        return 5, None
+
+    monkeypatch.setattr(entry, "advance_macro", advance)
+    job = dict(stage="collect", checkpoint="test", seed=1, training_seed=1, round=1, root_noise={})
+    with (tmp_path / "decisions.jsonl").open("w") as stream:
+        result = entry.drive(NS(env=env), tmp_path, contract, job, s.config, stream, None)
+    assert result["disposition"] == "DeadEnd" and result["latency"]["submissions"] == prefix
+    result.update(stage="collect", version="test", parent_hash="p", c=1)
+    (tmp_path / "summary.json").write_text(json.dumps(result))
+    samples = list(examples(tmp_path, contract, "collect", "p", 1))
+    assert [sum(x[2]) for x in samples] == [1.] * prefix + [0.]
+    assert all(x[3] == (0., 1.) for x in samples)

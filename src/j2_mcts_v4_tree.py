@@ -92,6 +92,12 @@ class Edge:
     terminal: Outcome | None = None
 
     @property
+    def dead_end(self):
+        if self.pending:
+            return False
+        return self.terminal.hard if self.terminal else bool(self.child and self.child.dead_end)
+
+    @property
     def q(self):
         return self.w / self.n if self.n else 0.
 
@@ -100,6 +106,7 @@ class Edge:
 class Node:
     fingerprint: str
     edges: dict[int, Edge]
+    dead_end: bool = False
 
     @classmethod
     def expand(cls, fingerprint, legal, priors):
@@ -151,6 +158,8 @@ class Search:
     spent: int = 0
     completed: int = 0
     reserved: int = 0
+    dead_end_nodes: int = 0
+    dead_end_max_propagation_depth: int = 0
 
     def release(self, key):
         ticket = self.pending.pop(key)
@@ -187,6 +196,16 @@ class Search:
             value = value.earlier(count * DT)
             edge.n += 1
             edge.w += value.score(self.config.c)
+        # Proofs are independent of Q. Release this ticket before checking
+        # siblings so that outstanding simulations cannot close a node.
+        if last.dead_end:
+            parents = [self.root, *(edge.child for edge in path[:-1])]
+            for depth, parent in enumerate(reversed(parents), 1):
+                if parent.dead_end or not all(e.dead_end for e in parent.edges.values()):
+                    break
+                parent.dead_end = True
+                self.dead_end_nodes += 1
+                self.dead_end_max_propagation_depth = max(self.dead_end_max_propagation_depth, depth)
         self.spent += sum(steps)
         self.completed += 1
         self.depths[len(steps)] += 1
@@ -196,7 +215,7 @@ class Search:
             raise ValueError("Duplicate search key")
         cfg = self.config
         available = (cfg.microsteps - self.spent - self.reserved) // MACRO_STEPS
-        if available < 1 or self.completed + len(self.pending) >= cfg.searches:
+        if self.root.dead_end or available < 1 or self.completed + len(self.pending) >= cfg.searches:
             return None
         ticket = self._select(self.root, min(available, MAX_DEPTH))
         if ticket is not None:
@@ -219,6 +238,8 @@ class Search:
 
         for i in sorted(node.edges, key=score, reverse=True):
             edge = node.edges[i]
+            if edge.dead_end:
+                continue
             if edge.child is None or depth + 1 == MAX_DEPTH:
                 if edge.pending:
                     continue
@@ -231,14 +252,20 @@ class Search:
 
     def decision(self):
         edges = self.root.edges
-        valid = {i: e for i, e in edges.items() if e.n and not (e.terminal and e.terminal.hard)}
+        valid = {i: e for i, e in edges.items() if e.n and not e.dead_end}
         total = sum(e.n for e in valid.values())
         visits = [valid[i].n if i in valid else 0 for i in range(len(ACTION_ORDER))]
         selected = max(valid, key=lambda i: (valid[i].n, valid[i].q, -i), default=None)
         return dict(action=selected, pi=[n / total for n in visits] if total else None,
                     visits=visits, completed=self.completed, microsteps=self.spent,
-                    depths=dict(self.depths), coverage=sum(e.n > 0 for e in edges.values()) / len(edges),
+                    dead_end=self.root.dead_end, dead_end_nodes=self.dead_end_nodes,
+                    dead_end_max_propagation_depth=self.dead_end_max_propagation_depth,
+                    dead_end_root_actions=sum(e.dead_end for e in edges.values()),
+                    dead_end_removed_visits=sum(e.n for e in edges.values() if e.dead_end),
+                    dead_end_early_stop=(self.root.dead_end and self.completed < self.config.searches
+                                         and self.spent + MACRO_STEPS <= self.config.microsteps),
+                    depths=dict(self.depths), coverage=sum(e.n > 0 for e in edges.values()) / max(1, len(edges)),
                     root_stats={i: dict(n=e.n, q=e.q, prior=e.prior,
                                         search_prior=self.root_priors[i] if self.root_priors is not None else e.prior,
-                                        rejected=bool(e.terminal and e.terminal.hard))
+                                        rejected=e.dead_end)
                                 for i, e in edges.items()})
