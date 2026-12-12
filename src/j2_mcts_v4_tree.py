@@ -1,0 +1,225 @@
+"""V4-A search math. Only the parent owns tree state and reservations."""
+
+from collections import Counter
+from dataclasses import dataclass, field
+from math import exp, isfinite, sqrt
+from typing import Protocol
+
+from src.j2_mcts import ACTION_ORDER, DT, MACRO_STEPS
+
+
+@dataclass(frozen=True)
+class Value:
+    success: float
+    failure: float
+
+    def __post_init__(self):
+        if not (0 <= self.success <= 1 and 0 <= self.failure <= 1):
+            raise ValueError("Invalid S/F prediction")
+
+    def earlier(self, seconds):
+        if seconds < 0 or not isfinite(seconds):
+            raise ValueError("Invalid elapsed simulation time")
+        return Value(self.success * exp(-seconds / 250.), self.failure)
+
+    def score(self, c):
+        return self.success - c * self.failure
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """Only adjudicated task endings enter the tree. Interruptions have no Outcome."""
+    reason: str
+    arrived: bool
+    hard: bool
+
+    def __post_init__(self):
+        if (not self.reason or type(self.arrived) is not bool or type(self.hard) is not bool
+                or (self.arrived and self.hard)):
+            raise ValueError("Invalid task outcome")
+
+    @property
+    def value(self):
+        return Value(1., 0.) if self.arrived else Value(0., 1.)
+
+
+class DrivingContract(Protocol):
+    """Supplied explicitly by the experiment. No implicit observation or outcome defaults."""
+    version: str
+    obs_dim: int
+
+    def observe(self, env, legal: tuple[bool, ...]) -> tuple[float, ...]:
+        ...
+
+    def outcome(self, env, terminal: dict | None) -> Outcome | None:
+        """Return an adjudicated task ending, or None to keep driving."""
+        ...
+
+
+@dataclass(frozen=True)
+class SearchConfig:
+    workers: int
+    searches: int
+    microsteps: int
+    c: int
+    exploration: float
+    virtual_loss: float
+    batch_size: int
+    wait_ms: float
+
+    def __post_init__(self):
+        if any(type(x) is not int for x in (self.workers, self.c, self.searches, self.microsteps, self.batch_size)):
+            raise ValueError("Search counts and c must be integers")
+        if self.workers not in (8, 16, 32) or self.c not in (0, 1):
+            raise ValueError("Expected 8/16/32 workers and c in {0, 1}")
+        if min(self.searches, self.batch_size) < 1 or self.microsteps < MACRO_STEPS:
+            raise ValueError("Invalid search or inference budget")
+        for x in (self.exploration, self.virtual_loss, self.wait_ms):
+            if not isfinite(x) or x < 0:
+                raise ValueError("Search parameters must be finite and non-negative")
+
+
+MAX_DEPTH = 12
+
+
+@dataclass
+class Edge:
+    prior: float
+    n: int = 0
+    w: float = 0.
+    pending: int = 0
+    child: "Node | None" = None
+    terminal: Outcome | None = None
+
+    @property
+    def q(self):
+        return self.w / self.n if self.n else 0.
+
+
+@dataclass
+class Node:
+    fingerprint: str
+    edges: dict[int, Edge]
+
+    @classmethod
+    def expand(cls, fingerprint, legal, priors):
+        if len(priors) != len(ACTION_ORDER) or len(legal) != len(priors):
+            raise ValueError("Expected one mask and prior per action")
+        if any(p < 0 or not isfinite(p) or (not allowed and p)
+               for p, allowed in zip(priors, legal)) or abs(sum(priors) - 1.) > 1e-5:
+            raise ValueError("Invalid masked policy")
+        return cls(fingerprint, {i: Edge(p) for i, p in enumerate(priors) if legal[i]})
+
+    def matches(self, fingerprint, legal):
+        return (self.fingerprint == fingerprint and
+                self.edges.keys() == {i for i, allowed in enumerate(legal) if allowed})
+
+
+@dataclass
+class Ticket:
+    actions: tuple[int, ...]
+    path: tuple[Edge, ...]
+
+    @property
+    def cost(self):
+        return len(self.path) * MACRO_STEPS
+
+
+@dataclass
+class Search:
+    root: Node
+    config: SearchConfig
+    pending: dict[int, Ticket] = field(default_factory=dict)
+    depths: Counter = field(default_factory=Counter)
+    spent: int = 0
+    completed: int = 0
+    reserved: int = 0
+
+    def release(self, key):
+        ticket = self.pending.pop(key)
+        self.reserved -= ticket.cost
+        for edge in ticket.path:
+            edge.pending -= 1
+        return ticket
+
+    def cancel_all(self):
+        for key in list(self.pending):
+            self.release(key)
+
+    def complete(self, key, steps, *, outcome=None, child=None, value=None):
+        """Back up actual edge durations, including a shortened final macro."""
+        ticket = self.release(key)
+        if not 1 <= len(steps) <= len(ticket.path) or any(s != MACRO_STEPS for s in steps[:-1]):
+            raise ValueError("Invalid simulated prefix")
+        if not 0 <= steps[-1] <= MACRO_STEPS:
+            raise ValueError("Invalid last macro duration")
+        path = ticket.path[:len(steps)]
+        last = path[-1]
+        if outcome is not None:
+            value = outcome.value
+            if last.child is not None or last.terminal not in (None, outcome):
+                raise RuntimeError("Terminal disagrees with prior branch")
+            last.terminal = outcome
+        else:
+            if len(steps) != len(ticket.path) or steps[-1] != MACRO_STEPS or not child or not value:
+                raise ValueError("Incomplete leaf")
+            if last.terminal or (last.child and last.child.fingerprint != child.fingerprint):
+                raise RuntimeError("Replayed leaf disagrees with tree")
+            last.child = last.child or child
+        for edge, count in reversed(list(zip(path, steps))):
+            value = value.earlier(count * DT)
+            edge.n += 1
+            edge.w += value.score(self.config.c)
+        self.spent += sum(steps)
+        self.completed += 1
+        self.depths[len(steps)] += 1
+
+    def reserve(self, key):
+        if key in self.pending:
+            raise ValueError("Duplicate search key")
+        cfg = self.config
+        available = (cfg.microsteps - self.spent - self.reserved) // MACRO_STEPS
+        if available < 1 or self.completed + len(self.pending) >= cfg.searches:
+            return None
+        ticket = self._select(self.root, min(available, MAX_DEPTH))
+        if ticket is not None:
+            self.pending[key] = ticket
+            self.reserved += ticket.cost
+            for edge in ticket.path:
+                edge.pending += 1
+        return ticket
+
+    def _select(self, node, remaining, depth=0):
+        cfg = self.config
+        scale = cfg.exploration * sqrt(max(1, sum(e.n + e.pending for e in node.edges.values())))
+
+        def score(i):
+            edge = node.edges[i]
+            total = edge.n + edge.pending
+            q = (edge.w - cfg.virtual_loss * edge.pending) / total if total else 0.
+            return q + scale * edge.prior / (1 + total)
+
+        for i in sorted(node.edges, key=score, reverse=True):
+            edge = node.edges[i]
+            if edge.child is None or depth + 1 == MAX_DEPTH:
+                if edge.pending:
+                    continue
+                return Ticket((i,), (edge,))
+            if remaining > 1:
+                suffix = self._select(edge.child, remaining - 1, depth + 1)
+                if suffix:
+                    return Ticket((i, *suffix.actions), (edge, *suffix.path))
+        return None
+
+    def decision(self):
+        edges = self.root.edges
+        valid = {i: e for i, e in edges.items() if e.n and not (e.terminal and e.terminal.hard)}
+        total = sum(e.n for e in valid.values())
+        visits = [valid[i].n if i in valid else 0 for i in range(len(ACTION_ORDER))]
+        selected = max(valid, key=lambda i: (valid[i].n, valid[i].q, -i), default=None)
+        return dict(action=selected, pi=[n / total for n in visits] if total else None,
+                    visits=visits, completed=self.completed, microsteps=self.spent,
+                    depths=dict(self.depths), coverage=sum(e.n > 0 for e in edges.values()) / len(edges),
+                    root_stats={i: dict(n=e.n, q=e.q, prior=e.prior,
+                                        rejected=bool(e.terminal and e.terminal.hard))
+                                for i, e in edges.items()})

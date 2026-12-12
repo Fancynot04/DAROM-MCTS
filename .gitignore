@@ -92,3 +92,11 @@
 !/tests/test_stalled.py
 
 !/src/j2_mcts_fork.py
+
+# V4-A implementation and regression tests.
+!/src/agents/j2_mcts_v4.py
+!/src/j2_mcts_v4_tree.py
+!/src/j2_mcts_v4_runtime.py
+!/src/j2_mcts_v4_train.py
+!/src/j2_mcts_v4.py
+!/tests/test_j2_mcts_v4.py

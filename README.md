@@ -2,6 +2,46 @@
 
 DAROM-MCTS 使用蒙特卡洛树搜索（MCTS）控制 SUMO 中的单辆 Ego。车辆从 Antwerp J2 的 O3 经 E75、E76、E77 驶向 D3。规划器读取实时 TraCI 状态，通过独立 SUMO 实例重放已执行的动作前缀，再评估候选动作。V3 使用同一仿真模型规划和驾驶，无需加载训练权重。
 
+## V4-A 异步搜索与长期价值学习
+
+V4-A 使用独立入口 [src.j2_mcts_v4](src/j2_mcts_v4.py)。V3-B 的入口和权重要求保持原样。V4-A 沿用 15 个联合动作、每 0.5 秒决策、每层最多 5 个 0.1 秒 SUMO 微步。每条路径最多 12 层，遇到新叶子直接估值。没有树外 Rollout、额外后备制动验证、TTC 奖励或强制 500 ms 截止。
+
+**接入前需确定观测和终局。** 配置中的 `contract` 指向可导入的 Python 模块，模块须导出名为 `contract` 的对象，实现 [DrivingContract](src/j2_mcts_v4_tree.py)。当前没有默认任务实现。
+
+| 接口 | 约定 |
+| --- | --- |
+| `version`、`obs_dim` | 非空版本字符串和观测维度。观测或判定语义变化时更新版本。训练和推理都校验版本及维度。 |
+| `observe(env, legal)` | 从当前实时仿真状态读取有限浮点向量。合法动作按照 `ACTION_ORDER` 的顺序单独传入，网络输入维度不预设。 |
+| `outcome(env, terminal)` | 每个宏步结束后返回 `Outcome(reason, arrived, hard)`，继续驾驶时返回 `None`。底层 SUMO/J2 已停止但插件无法判定时报告错误，禁止猜测结局。 |
+
+插件应只读，主车和分支共用同一个实现。底层微步停止条件仍由 J2 执行器处理。`hard` 用于标识需要从首宏步候选中剔除的失败。深层失败影响 Q，不能直接否决根动作。过滤后没有有效访问时记录 `no_valid_action`，中止当前回合，无兜底动作，整个回合不生成终局标签。首步过滤无法保证后续安全。
+
+### 搜索与训练
+
+父进程按 PUCT 选路，预留一次搜索和整条路径的微步数，返回后按实际推进结算。未扩展叶子在途时改选其他可用路径，完成或中断均撤销虚拟损失。空闲仿真槽可在其他叶子等待推理时接新任务。独立推理进程满批或到达等待时间即返回。根指纹 `root_state` 与合法掩码均匹配时才继承已执行动作的子树。继承访问计入 π，当前周期的预算只计新增搜索。访问数并列时依次比较 Q 和原动作顺序。
+
+共享两层 256 单元 ReLU 网络，策略头屏蔽非法项，价值头输出两个 Sigmoid 分量。按完整回合结局 z 和剩余仿真秒数训练 `S = z exp(−(T−t)/250)`、`F = 1−z`。回传每条边时仅对 S 乘以 `exp(−Δt/250)`，以 `S−cF` 更新 Q。两组从同一预训练权重开始，c 分别取 0、1。逐轮继承权重，每轮用当轮完整轨迹拟合 π、S、F。中断不生成样本，不引入历史回放或模型晋升门槛。
+
+### 运行接口
+
+在 Linux 的单线程 Libsumo 1.18.0 父进程环境使用，仍需匹配的 SUMO 1.18.0 可执行文件。独立仿真环境各自建树，分别启动分支和推理进程。实验前应按项目要求确认参数并登记。配置文件为 JSON，输出须为新目录。
+
+```bash
+python -B -m src.j2_mcts_v4 --config /path/to/run.json --output /path/to/new-output
+```
+
+所有阶段需要 `stage`、`contract`、`binary`、`traffic`、`traffic_index`、`seeds`（交通种子列表）和 `environments`（并发环境上限）。可选 `wall_seconds` 限制单回合墙钟时间。交通归档使用 V3 Medium 格式，校验配置、路线和种子。下表列出各阶段的额外字段。
+
+| stage | 输入及输出 |
+| --- | --- |
+| `expert` | `expert` 指向含各交通种子目录的已完成 V3-B 归档。按 `decisions.jsonl` 回放，核对 `summary.json`、步号和终局。仅以 `verified_feasible` 的已执行动作监督策略。配置 `fit`，输出 `initial/model.pt`。 |
+| `iterate` | `checkpoint` 指向初始模型，另传 `rounds`、`search`、`fit`。每轮生成 `round-N/update/model.pt` 和训练损失。不同 c 使用独立运行目录。 |
+| `evaluate` | 传 `checkpoint` 和基准 `search`。固定模型和种子，依次评估 128/64/32/16 次搜索，微步上限 1,200。可用 `native` 指向同种子 Native 归档，读取每个种子的 `summary.json` 与 `trajectory.jsonl.gz`，只在双方到达时计算行程时间差。 |
+
+- `search` 必填 `workers`（8/16/32）、`searches`（基准 128）、`microsteps`（基准 1200）、`c`、`exploration`、`virtual_loss`、`batch_size`（推理批量）和 `wait_ms`（首个叶子开始等待的毫秒数）。
+- `fit` 必填 `optimizer`（Adam 或 SGD）、`lr`、`epochs`、`batch_size`、`seed`（训练种子）和 `weights`（按策略交叉熵、S 均方误差、F 均方误差顺序填写三个正权重）。
+- `manifest.json` 保存配置与源码指纹。各阶段的 `results.json` 汇总实际回合数、严格到达、碰撞、每小时完成回合数及从提取观测到首个实际提交的 P95、P99、超过 500 ms 比例。无提交步骤不进入时延分母。对照 TTC 仅取当前车道前车。各回合 `decisions.jsonl` 保留观测、策略、有效访问、根统计、深度分布和覆盖率，`steps.jsonl` 保存微步控制与交通轨迹。
+
 ## V3 变体
 
 | 参数 | 根节点决策 |
