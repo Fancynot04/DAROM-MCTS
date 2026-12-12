@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict
+from functools import partial
 import gzip
 from importlib import import_module
 import json
@@ -19,15 +20,21 @@ from src.j2_mcts_fork import ForkDeadline, bootstrap_affinity, episode_writers, 
 # Only internal episode subprocesses pass --replay-backend fork.
 _affinity = bootstrap_affinity() if __name__ == "__main__" else None
 
+from numpy.random import default_rng
+
 from src.experiment_tracking import atomic_json, evaluation_fingerprint, sha256
 from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_macro,
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
 from src.j2_mcts_v4_train import FitConfig, fit
-from src.j2_mcts_v4_tree import SearchConfig
+from src.j2_mcts_v4_tree import RootNoise, SearchConfig
 
 if _affinity is not None:
     restore_affinity(_affinity)
+
+
+EVALUATION_SEARCHES = (128, 64, 32)
+EVALUATION_MICROSTEPS = 1200
 
 
 def contract_for(name):
@@ -41,10 +48,12 @@ def contract_for(name):
 def latency(times):
     times = sorted(times)
     n = len(times)
+    over = sum(t > .5 for t in times)
     return dict(submissions=n, p95_s=times[ceil(.95*n)-1] if n else None,
                 p99_s=times[ceil(.99*n)-1] if n else None,
-                over_500ms=sum(t > .5 for t in times),
-                over_500ms_fraction=sum(t > .5 for t in times) / n if n else None)
+                max_s=times[-1] if n else None,
+                within_500ms_fraction=(n - over) / n if n else None,
+                over_500ms=over, over_500ms_fraction=over / n if n else None)
 
 
 def checked_input(job):
@@ -72,6 +81,28 @@ def teacher_actions(folder, runtime):
             yield decision
 
 
+def verify_teacher_end(teacher, env, outcome, terminal):
+    """V3-B emits a final placeholder when an exit was missed at a decision boundary."""
+    if terminal is None and outcome.reason == "Missed Exit":
+        marker = next(teacher, None) or {}
+        end = marker.get("terminal") or {}
+        if (marker.get("step") != env.active_steps[EGO]
+                or marker.get("fallback") != "terminal_before_decision"
+                or end.get("before_action") is not True or end.get("reason") != outcome.reason
+                or end.get("effective_time") != env.world.conn.simulation.getTime()):
+            raise ValueError("Teacher replay diverged at pre-action exit")
+    if next(teacher, None) is not None:
+        raise ValueError("Unconsumed teacher actions")
+
+
+def training_noise(job):
+    if job["stage"] != "collect":
+        return None
+    # Each environment has a private stream, independent of branch completion order.
+    rng = default_rng([job["training_seed"], job["round"], job["seed"]])
+    return partial(RootNoise(**job["root_noise"]).mix, rng=rng)
+
+
 def drive(live, folder, contract, job, settings, stream, steps):
     env = live.env
     runtime = env.j2_world.runtime
@@ -81,8 +112,11 @@ def drive(live, folder, contract, job, settings, stream, steps):
     writers = episode_writers(folder)
     limit = job.get("wall_seconds")
     deadline = perf_counter() + limit if limit is not None else None
-    service = nullcontext() if expert else inference(job["checkpoint"], settings, contract, deadline)
-    previous = outcome = None
+    # Subsequent roots are checked at the end of the preceding macro, just like branch leaves.
+    outcome = adjudicate(env, None, contract)
+    noise = training_noise(job) if outcome is None else None
+    service = nullcontext() if expert or outcome else inference(job["checkpoint"], settings, contract, deadline)
+    previous = terminal = None
     elapsed = 0
     times = []
     status = "interrupted"
@@ -102,7 +136,7 @@ def drive(live, folder, contract, job, settings, stream, steps):
                     row = dict(action=index, verified=verified, pi=None)
                 else:
                     branches = Branches(live, folder, writers, model, contract)
-                    row, previous = plan(state, previous, settings, branches, deadline)
+                    row, previous = plan(state, previous, settings, branches, deadline, noise)
                 row.update(elapsed_s=elapsed * DT, obs=state.obs, legal=state.legal,
                            fingerprint=state.fingerprint, applied=False)
                 if row["action"] is None:
@@ -132,11 +166,13 @@ def drive(live, folder, contract, job, settings, stream, steps):
                     times.append(row["submitted_wall_s"])
                 outcome = adjudicate(env, terminal, contract)
                 row.update(selected=action, advanced=count, terminal=terminal)
+                if outcome and terminal is None:
+                    row["boundary_outcome"] = asdict(outcome)
                 jsonl(stream, row)
-                if outcome:
-                    status = outcome.reason
-                    if expert and next(teacher, None) is not None:
-                        raise ValueError("Unconsumed teacher actions")
+            if outcome:
+                status = outcome.reason
+                if expert:
+                    verify_teacher_end(teacher, env, outcome, terminal)
     except ForkDeadline:
         status = "computation_cutoff"
     finally:
@@ -213,9 +249,18 @@ def collect(base, folder, seeds, index, environments, native=None):
     wall = perf_counter() - start
     rows = [json.loads((p / "summary.json").read_text()) for p in episodes]
     times = []
+    searches = microsteps = at_limit = 0
+    evaluating = base["stage"] == "evaluate"
     for path in episodes:
         with (path / "decisions.jsonl").open() as stream:
-            times.extend(d["submitted_wall_s"] for d in map(json.loads, stream) if d["applied"])
+            for decision in map(json.loads, stream):
+                if not decision["applied"]:
+                    continue
+                times.append(decision["submitted_wall_s"])
+                if evaluating:
+                    searches += decision["completed"]
+                    microsteps += decision["microsteps"]
+                    at_limit += decision["completed"] == base["search"]["searches"]
     complete = sum(r["outcome"] is not None for r in rows)
     arrived = sum(bool(r["outcome"] and r["outcome"]["arrived"]) for r in rows)
     collisions = sum(r["metrics"]["collision_frames"] > 0 for r in rows)
@@ -223,6 +268,12 @@ def collect(base, folder, seeds, index, environments, native=None):
                   arrival_rate=arrived/len(rows), collisions=collisions, collision_rate=collisions/len(rows),
                   dispositions={r["seed"]: r["disposition"] for r in rows},
                   wall_s=wall, complete_per_hour=complete * 3600 / wall, latency=latency(times))
+    if evaluating:
+        n = len(times)
+        report.update(search=base["search"], parent_hash=base["parent_hash"],
+                      mean_completed_searches=searches / n if n else None,
+                      mean_microsteps=microsteps / n if n else None,
+                      reached_search_limit_fraction=at_limit / n if n else None)
     if native:
         report["paired"] = paired_native(rows, native, index["files"])
     atomic_json(folder / "results.json", report)
@@ -249,6 +300,14 @@ def run(spec, output):
     job = dict(stage=stage, traffic=spec["traffic"], binary=spec["binary"],
                contract=spec["contract"], wall_seconds=spec.get("wall_seconds"))
     fit_config = FitConfig(**spec["fit"]) if stage != "evaluate" else None
+    if stage == "iterate":
+        noise = RootNoise(**spec.get("root_noise", {}))
+        if type(fit_config.seed) is not int or fit_config.seed < 0 or min(seeds) < 0:
+            raise ValueError("Training and traffic seeds must be nonnegative integers")
+        spec = dict(spec, root_noise=asdict(noise))
+        job.update(root_noise=spec["root_noise"], training_seed=fit_config.seed)
+    elif "root_noise" in spec:
+        raise ValueError("Root noise is only supported during policy iteration")
     if stage == "expert":
         job["expert"] = spec["expert"]
     else:
@@ -257,8 +316,10 @@ def run(spec, output):
         job.update(checkpoint=str(checkpoint), parent_hash=sha256(checkpoint), search=asdict(settings))
         if stage == "iterate" and spec["rounds"] < 1:
             raise ValueError("Positive round count required")
-        if stage == "evaluate" and (settings.searches, settings.microsteps) != (128, 1200):
-            raise ValueError("Evaluation sweeps from 128 searches at a fixed 1,200 microsteps")
+        if stage == "evaluate":
+            if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
+                raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
+            spec = dict(spec, evaluation_searches=EVALUATION_SEARCHES)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          text=True, capture_output=True)
     output.mkdir(parents=True, exist_ok=False)
@@ -271,13 +332,13 @@ def run(spec, output):
     elif stage == "iterate":
         for step in range(1, spec["rounds"] + 1):
             folder = output / f"round-{step}"
-            job.update(stage="collect", checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
+            job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
             paths = collect(job, folder, seeds, index, spec["environments"])
             checkpoint = fit(paths, folder / "update", contract, fit_config, parent=checkpoint, c=settings.c)
     else:
-        for budget in (128, 64, 32, 16):
-            job["search"].update(searches=budget, microsteps=1200)
-            collect(job, output / f"search-{budget}", seeds, index, spec["environments"],
+        for limit in EVALUATION_SEARCHES:
+            evaluation = dict(job, search=dict(job["search"], searches=limit))
+            collect(evaluation, output / f"search-{limit}", seeds, index, spec["environments"],
                     native=Path(spec["native"]) if spec.get("native") else None)
 
 

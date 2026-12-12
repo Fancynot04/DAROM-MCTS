@@ -192,7 +192,7 @@ def run_search(search, branches, deadline=None):
         branches.cancel()
 
 
-def plan(state, previous, config, branches, deadline=None):
+def plan(state, previous, config, branches, deadline=None, root_noise=None):
     reused = previous is not None and previous.matches(state.fingerprint, state.legal)
     if reused:
         root = previous
@@ -203,7 +203,8 @@ def plan(state, previous, config, branches, deadline=None):
         if key != -1:
             raise RuntimeError("Unexpected inference reply at root")
         root = Node.expand(state.fingerprint, state.legal, priors)
-    row = run_search(Search(root, config), branches, deadline)
+    mixed = root_noise(root) if root_noise is not None else None
+    row = run_search(Search(root, config, root_priors=mixed), branches, deadline)
     row.update(reused=reused, forks=branches.started, reaped=branches.reaped,
                peak_inflight=branches.peak_inflight)
     index = row["action"]

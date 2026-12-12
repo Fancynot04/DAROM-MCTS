@@ -52,7 +52,7 @@ class DrivingContract(Protocol):
         ...
 
     def outcome(self, env, terminal: dict | None) -> Outcome | None:
-        """Return an adjudicated task ending, or None to keep driving."""
+        """Check the initial root and every macro boundary. None means keep driving."""
         ...
 
 
@@ -115,6 +115,22 @@ class Node:
                 self.edges.keys() == {i for i, allowed in enumerate(legal) if allowed})
 
 
+@dataclass(frozen=True)
+class RootNoise:
+    epsilon: float = .15
+    alpha: float = .3
+
+    def __post_init__(self):
+        if not 0 < self.epsilon <= 1 or not isfinite(self.alpha) or self.alpha <= 0:
+            raise ValueError("Expected 0 < epsilon <= 1 and positive finite Dirichlet alpha")
+
+    def mix(self, root, rng):
+        """Draw once for this decision. Preserve the network priors in the reusable tree."""
+        draw = rng.dirichlet([self.alpha] * len(root.edges))
+        return {i: (1. - self.epsilon) * edge.prior + self.epsilon * float(p)
+                for (i, edge), p in zip(root.edges.items(), draw)}
+
+
 @dataclass
 class Ticket:
     actions: tuple[int, ...]
@@ -129,6 +145,7 @@ class Ticket:
 class Search:
     root: Node
     config: SearchConfig
+    root_priors: dict[int, float] | None = None
     pending: dict[int, Ticket] = field(default_factory=dict)
     depths: Counter = field(default_factory=Counter)
     spent: int = 0
@@ -197,7 +214,8 @@ class Search:
             edge = node.edges[i]
             total = edge.n + edge.pending
             q = (edge.w - cfg.virtual_loss * edge.pending) / total if total else 0.
-            return q + scale * edge.prior / (1 + total)
+            prior = self.root_priors[i] if depth == 0 and self.root_priors is not None else edge.prior
+            return q + scale * prior / (1 + total)
 
         for i in sorted(node.edges, key=score, reverse=True):
             edge = node.edges[i]
@@ -221,5 +239,6 @@ class Search:
                     visits=visits, completed=self.completed, microsteps=self.spent,
                     depths=dict(self.depths), coverage=sum(e.n > 0 for e in edges.values()) / len(edges),
                     root_stats={i: dict(n=e.n, q=e.q, prior=e.prior,
+                                        search_prior=self.root_priors[i] if self.root_priors is not None else e.prior,
                                         rejected=bool(e.terminal and e.terminal.hard))
                                 for i, e in edges.items()})
