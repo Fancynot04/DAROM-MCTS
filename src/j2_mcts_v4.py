@@ -9,7 +9,7 @@ from functools import partial
 import gzip
 from importlib import import_module
 import json
-from math import ceil, isfinite
+from math import ceil, exp, isfinite, log
 from pathlib import Path
 from statistics import mean, median
 import subprocess
@@ -101,11 +101,115 @@ def training_noise(job):
     if job["stage"] != "collect":
         return None
     # Each environment has a private stream, independent of branch completion order.
-    rng = default_rng([job["training_seed"], job["round"], job["seed"]])
+    key = [job["training_seed"], job["round"], job["seed"]]
+    rng = default_rng(key + ([1] if "branch" in job else []))
     if job.get("search", {}).get("root_mode", "puct") != "puct":
         scale = job["root_noise"]["gumbel_scale"]
         return lambda root: {i: float(rng.gumbel(scale=scale)) for i in root.edges}
     return partial(RootNoise(**job["root_noise"]).mix, rng=rng)
+
+
+def exploration_options(spec):
+    temperature = spec.get("visit_temperature", 0.)
+    probability = spec.get("branch_probability", 0.)
+    for v in (temperature, probability):
+        if type(v) not in (float, int) or not isfinite(v) or v < 0:
+            raise ValueError("Training exploration parameters must be finite nonnegative numbers")
+    if probability > 1:
+        raise ValueError("Invalid branch probability")
+    if temperature and spec["search"].get("root_mode", "puct") != "puct":
+        raise ValueError("Visit sampling requires PUCT, not Gumbel selection")
+    return dict(visit_temperature=temperature, branch_probability=probability)
+
+
+def sample_visits(row, temperature, rng):
+    # visits already excludes proven failures. Never sample the completed-Q target.
+    counts = row["visits"]
+    peak = max(counts)
+    weights = [exp(log(n / peak) / temperature) if n else 0. for n in counts]
+    total = sum(weights)
+    probabilities = [x / total for x in weights]
+    row.update(greedy_action=row["action"], behavior_pi=probabilities,
+               action=int(rng.choice(len(counts), p=probabilities)))
+
+
+def choose_branch(rows, rng):
+    """Uniform over eligible decisions, then uniform over matching alternatives."""
+    options = []
+    for step, row in enumerate(rows):
+        if not row["applied"]:
+            continue
+        a = row["action"]
+        accel, side = ACTION_ORDER[a]
+        alternatives = [i for i, (v, direction) in enumerate(ACTION_ORDER)
+                        if v == accel and bool(side) != bool(direction)
+                        and row["legal"][i] and row["visits"][i] > 0
+                        and not row["root_stats"][str(i)]["rejected"]]
+        if alternatives:
+            options.append((step, alternatives))
+    if not options:
+        return None
+    step, alternatives = options[int(rng.integers(len(options)))]
+    row = rows[step]
+    return dict(step=step, elapsed_s=row["elapsed_s"], fingerprint=row["fingerprint"],
+                original=row["action"], alternative=int(rng.choice(alternatives)),
+                eligible_roots=len(options))
+
+
+def restore_branch(live, contract, job):
+    branch = job["branch"]
+    source = Path(branch["source"])
+    if sha256(source) != branch["sha256"]:
+        raise RuntimeError("Source trajectory changed")
+    with source.open() as stream:
+        for step, row in enumerate(map(json.loads, stream)):
+            if not row["applied"]:
+                break
+            if step == branch["step"]:
+                state = capture(live.env, contract)
+                a = branch["alternative"]
+                if (state.fingerprint != row["fingerprint"] or state.fingerprint != branch["fingerprint"]
+                        or list(state.legal) != row["legal"] or list(state.obs) != row["obs"]
+                        or not state.legal[a] or not row["visits"][a] or row["root_stats"][str(a)]["rejected"]
+                        or row["action"] != branch["original"] or row["elapsed_s"] != branch["elapsed_s"]):
+                    raise RuntimeError("Branch point mismatch")
+                return
+            count, terminal = advance_macro(live, ACTION_ORDER[row["action"]])
+            if count != row["advanced"] or adjudicate(live.env, terminal, contract) is not None:
+                raise RuntimeError("Branch prefix diverged")
+    raise RuntimeError("Missing branch point")
+
+
+def collect_branches(job, folder, paths, environments):
+    branches, records = [], []
+    for path in paths:
+        seed = int(path.name)
+        rng = default_rng([job["training_seed"], job["round"], seed, 3])
+        if rng.random() >= job["branch_probability"]:
+            continue
+        parent = json.loads((path / "summary.json").read_text())
+        if parent["outcome"] is None:
+            continue
+        source = path / "decisions.jsonl"
+        with source.open() as stream:
+            branch = choose_branch(map(json.loads, stream), rng)
+        if branch is None:
+            continue
+        branch.update(source=str(source.resolve()), sha256=sha256(source))
+        base = json.loads(path.with_suffix(".json").read_text())
+        location = folder / "branches" / path.name
+        atomic_json(location.with_suffix(".json"), dict(base, branch=branch, branch_probability=0.))
+        branches.append(location)
+        records.append(dict(seed=seed, branch=branch, original_status=parent["disposition"],
+                            original_time_s=parent["duration_s"]))
+    with ThreadPoolExecutor(max_workers=environments) as executor:
+        list(executor.map(launch, branches))
+    for record, path in zip(records, branches):
+        result = json.loads((path / "summary.json").read_text())
+        record.update(branch_status=result["disposition"], branch_time_s=result["duration_s"],
+                      branch_metrics=result["metrics"])
+    atomic_json(folder / "branches.json", dict(main_episodes=len(paths), pairs=records))
+    return branches
 
 
 def drive(live, folder, contract, job, settings, stream, steps):
@@ -122,7 +226,13 @@ def drive(live, folder, contract, job, settings, stream, steps):
     noise = training_noise(job) if outcome is None else None
     service = nullcontext() if expert or outcome else inference(job["checkpoint"], settings, contract, deadline)
     previous = terminal = None
-    elapsed = 0
+    branch = job.get("branch")
+    elapsed = round(branch["elapsed_s"] / DT) if branch else 0
+    forced = bool(branch)
+    sampler = None
+    if job["stage"] == "collect" and job.get("visit_temperature"):
+        rng = default_rng([job["training_seed"], job["round"], job["seed"], 2, int(forced)])
+        sampler = partial(sample_visits, temperature=job["visit_temperature"], rng=rng)
     times = []
     status = "interrupted"
     try:
@@ -132,7 +242,10 @@ def drive(live, folder, contract, job, settings, stream, steps):
                 if deadline is not None and start >= deadline:
                     raise ForkDeadline("Episode deadline")
                 state = capture(env, contract)
-                if expert:
+                if forced:
+                    row = dict(action=branch["alternative"], forced_branch=True, pi=None)
+                    forced = False
+                elif expert:
                     source = next(teacher, None)
                     if not source or source["step"] != env.active_steps[EGO]:
                         raise ValueError("Missing V3-B macro action")
@@ -141,7 +254,7 @@ def drive(live, folder, contract, job, settings, stream, steps):
                     row = dict(action=index, verified=verified, pi=None)
                 else:
                     branches = Branches(live, folder, writers, model, contract)
-                    row, previous = plan(state, previous, settings, branches, deadline, noise)
+                    row, previous = plan(state, previous, settings, branches, deadline, noise, sampler)
                 row.update(elapsed_s=elapsed * DT, obs=state.obs, legal=state.legal,
                            fingerprint=state.fingerprint, applied=False)
                 if row["action"] is None:
@@ -201,6 +314,10 @@ def episode(job, folder):
                        lateral_recovery=True, libsumo=True)
     try:
         live.reset()
+        if "branch" in job:
+            if job["stage"] != "collect":
+                raise ValueError("Branches are training-only")
+            restore_branch(live, contract, job)
         initial = sample(live.env)
         with (folder / "steps.jsonl").open("x") as steps, (folder / "decisions.jsonl").open("x") as stream:
             result = drive(live, folder, contract, job, settings, stream, steps)
@@ -208,6 +325,8 @@ def episode(job, folder):
                       parent_hash=job.get("parent_hash"), c=settings.c if settings else None,
                       runtime=live.env.j2_world.runtime,
                       metrics=episode_metrics(folder / "steps.jsonl", initial))
+        if "branch" in job:
+            result["branch"] = job["branch"]
         atomic_json(folder / "summary.json", result)
     finally:
         live.env.close()
@@ -436,6 +555,9 @@ def run(spec, output):
                contract=spec["contract"], wall_seconds=spec.get("wall_seconds"))
     fit_config = FitConfig(**spec["fit"]) if stage in ("expert", "iterate") else None
     if stage == "iterate":
+        options = exploration_options(spec)
+        spec = dict(spec, **options)
+        job.update(options)
         if spec["search"].get("root_mode", "puct") == "puct":
             noise = asdict(RootNoise(**spec.get("root_noise", {})))
         else:
@@ -465,7 +587,7 @@ def run(spec, output):
         job.update(root_noise=spec["root_noise"], training_seed=fit_config.seed)
     elif "root_noise" in spec:
         raise ValueError("Root noise is only supported during policy iteration")
-    elif {"replay_rounds", "replay_volume", "episodes_per_round", "validation", "probes"} & spec.keys():
+    elif {"visit_temperature", "branch_probability", "replay_rounds", "replay_volume", "episodes_per_round", "validation", "probes"} & spec.keys():
         raise ValueError("Replay, training schedule and validation require policy iteration")
     if stage == "expert":
         job["expert"] = spec["expert"]
@@ -500,6 +622,8 @@ def run(spec, output):
             folder = output / f"round-{step}"
             job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
             paths = collect(job, folder, round_seeds, index, spec["environments"])
+            if job["branch_probability"]:
+                paths = paths + collect_branches(job, folder, paths, spec["environments"])
             checkpoint = fit(paths, folder / "update", contract, fit_config,
                              parent=checkpoint, c=settings.c, replay=replay, probes=probes)
             if dev is not None and step % dev["every"] == 0:

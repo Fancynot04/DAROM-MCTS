@@ -42,11 +42,19 @@ def examples(folder: Path, contract, stage, parent_hash, c, *, provenance=None):
     outcome = Outcome(**summary["outcome"])
     if provenance is not None:
         provenance.append(dict(seed=summary.get("seed"), outcome=outcome.reason, samples=0))
+        if "branch" in summary:
+            provenance[-1]["branch_step"] = summary["branch"]["step"]
     end = outcome.value
     last = -1
     with (folder / "decisions.jsonl").open() as stream:
         for line in stream:
             row = json.loads(line)
+            if row.get("forced_branch"):
+                if (stage != "collect" or "branch" not in summary or last != -1
+                        or row["action"] != summary["branch"]["alternative"] or row["pi"] is not None):
+                    raise ValueError("Invalid forced branch")
+                last = row["elapsed_s"]
+                continue
             value_only = row.get("dead_end", False)
             if not row["applied"] and not value_only:
                 continue

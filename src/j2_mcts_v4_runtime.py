@@ -192,7 +192,7 @@ def run_search(search, branches, deadline=None):
         branches.cancel()
 
 
-def plan(state, previous, config, branches, deadline=None, root_noise=None):
+def plan(state, previous, config, branches, deadline=None, root_noise=None, sampler=None):
     reused = previous is not None and previous.matches(state.fingerprint, state.legal)
     if reused:
         root = previous
@@ -210,5 +210,8 @@ def plan(state, previous, config, branches, deadline=None, root_noise=None):
     row = run_search(search, branches, deadline)
     row.update(reused=reused, forks=branches.started, reaped=branches.reaped,
                peak_inflight=branches.peak_inflight)
+    if sampler is not None and row["action"] is not None:
+        sampler(row)
+        row["selected_depths"] = row["root_stats"][row["action"]]["depths"]
     index = row["action"]
     return row, root.edges[index].child if index is not None else None

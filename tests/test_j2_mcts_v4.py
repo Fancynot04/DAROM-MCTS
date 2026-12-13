@@ -967,3 +967,75 @@ def test_halving_counts_new_visits_on_reuse_and_releases_on_cancel():
     assert not warm.pending and warm.reserved == 0
     assert all(e.pending == 0 for e in warm.root.edges.values())
     assert warm.decision()["root_stats"][0]["new"] == 0
+
+
+@pytest.mark.parametrize("tau,expected", [(1., .25), (.5, .1)])
+def test_visit_sampling_keeps_target_and_reuses_actual_child(monkeypatch, tau, expected):
+    from types import SimpleNamespace
+    from src import j2_mcts_v4_runtime as runtime
+    from src.j2_mcts_v4 import sample_visits
+
+    root = node(3)
+    for i, n in enumerate([3, 1, 9]):
+        root.edges[i].n = n
+        root.edges[i].child = node(1, str(i))
+    root.edges[2].child.dead_end = True
+    state = runtime.State("root", (), (True,)*3 + (False,)*12)
+    branches = SimpleNamespace(started=0, reaped=0, peak_inflight=0)
+
+    def draw(size, p):
+        assert size == 15 and p[1] == pytest.approx(expected)
+        assert not any(p[2:])
+        return 1
+
+    monkeypatch.setattr(runtime, "run_search", lambda search, *_: search.decision())
+    row, child = runtime.plan(state, root, tree().config, branches,
+                              sampler=lambda r: sample_visits(r, tau, SimpleNamespace(choice=draw)))
+    assert row["greedy_action"] == 0 and row["action"] == 1 and child is root.edges[1].child
+    assert row["pi"][:2] == [.75, .25]
+
+
+def test_training_exploration_options():
+    from src.j2_mcts_v4 import exploration_options
+    assert exploration_options({}) == {"visit_temperature": 0, "branch_probability": 0}
+    for invalid in ({"visit_temperature": -1}, {"branch_probability": 1.1},
+                    {"visit_temperature": 1, "search": {"root_mode": "halving"}}):
+        with pytest.raises(ValueError):
+            exploration_options(invalid)
+
+
+def test_branch_restores_exact_root_and_excludes_intervention(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from src import j2_mcts_v4 as entry
+    from src.j2_mcts_v4_train import examples
+    from src.j2_mcts_v4_runtime import State
+
+    legal = [True]*5 + [False]*10
+    root = dict(applied=True, action=0, fingerprint="match", legal=legal, elapsed_s=.5, obs=[1.],
+                visits=[3, 1, 0, 0, 4]+[0]*10, root_stats={"1": {"rejected": False}})
+    rows = [dict(root, visits=[0]*15, advanced=5), root]
+    branch = entry.choose_branch(rows, entry.default_rng(9))
+    assert branch["step"] == 1 and branch["alternative"] == 1
+    root["root_stats"]["1"]["rejected"] = True
+    assert entry.choose_branch(rows, entry.default_rng(9)) is None
+    root["root_stats"]["1"]["rejected"] = False
+    source = tmp_path / "main.jsonl"
+    source.write_text("".join(json.dumps(r)+"\n" for r in rows))
+    branch.update(source=str(source), sha256=entry.sha256(source))
+    monkeypatch.setattr(entry, "advance_macro", lambda *_: (5, None))
+    monkeypatch.setattr(entry, "adjudicate", lambda *_: None)
+    monkeypatch.setattr(entry, "capture", lambda *_: State("match", (1.,), tuple(legal)))
+    live, contract = SimpleNamespace(env=None), SimpleNamespace(version="v", obs_dim=1)
+    entry.restore_branch(live, contract, dict(branch=branch))
+    with pytest.raises(RuntimeError, match="mismatch"):
+        entry.restore_branch(live, contract, dict(branch=dict(branch, fingerprint="bad")))
+    entry.atomic_json(tmp_path/"summary.json", dict(stage="collect", version="v", parent_hash="m", c=1,
+                      branch=branch, outcome=dict(reason="Arrived", hard=False, arrived=True), duration_s=2.))
+    forced = dict(root, action=1, forced_branch=True, pi=None)
+    after = dict(root, elapsed_s=1., pi=[1.]+[0.]*14)
+    (tmp_path/"decisions.jsonl").write_text(json.dumps(forced)+"\n"+json.dumps(after)+"\n")
+    provenance = []
+    samples = list(examples(tmp_path, contract, "collect", "m", 1, provenance=provenance))
+    assert len(samples) == 1 and samples[0][-1] == pytest.approx((exp(-1/250), 0))
+    assert provenance[0]["branch_step"] == 1 and provenance[0]["samples"] == 1
