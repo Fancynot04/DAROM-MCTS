@@ -189,6 +189,11 @@ def test_partial_labeled_expert_and_joint_round(tmp_path):
     decisions.write_text(json.dumps(dict(record, pi=policy))+"\n")
     updated = fit([folder], tmp_path / "joint", contract, config, parent=initial, c=1)
     assert sha256(initial) != sha256(updated)
+    from src.j2_mcts_v4_train import ReplayWindow
+    single = fit([folder], tmp_path / "single", contract, config, parent=initial, c=1,
+                 replay=ReplayWindow(1))
+    original = torch.load(updated, weights_only=True)["model"]
+    assert all(torch.equal(original[k], v) for k, v in torch.load(single, weights_only=True)["model"].items())
     with pytest.raises(ValueError, match="Mixed model"):
         list(examples(folder, contract, "collect", sha256(initial), 0))
 
@@ -390,7 +395,191 @@ def test_iteration_saves_effective_noise_and_uses_separate_rounds(tmp_path, monk
     entry.run(spec, tmp_path / "run")
     manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
     assert manifest["spec"]["root_noise"] == dict(alpha=.3, epsilon=.15)
+    assert manifest["spec"]["replay_rounds"] == 10
     assert len(draws) == 2 and draws[0] != draws[1]
+
+
+@pytest.mark.parametrize("invalid", [0, -1, 1.5, True, "10"])
+def test_invalid_replay_window(invalid):
+    from src.j2_mcts_v4_train import ReplayWindow
+    with pytest.raises(ValueError, match="replay_rounds"):
+        ReplayWindow(invalid)
+
+
+def test_iteration_replay_keeps_joint_targets_and_fixed_training_budget(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from src.agents.j2_mcts_v4 import PolicyValue
+    from src.experiment_tracking import sha256
+    from src.j2_mcts_v4_train import FitConfig, ReplayWindow, fit
+
+    contract = SimpleNamespace(version="fixture", obs_dim=1)
+    config = FitConfig("SGD", .001, 2, 3, (1., 1., 1.), 42)
+    checkpoint = tmp_path / "initial.pt"
+    torch.save(dict(version="fixture", obs_dim=1, model=PolicyValue(1).state_dict()), checkpoint)
+    replay = ReplayWindow(2)
+    original = PolicyValue.losses
+    seen = []
+
+    def observe(self, obs, legal, pi, targets):
+        seen.extend(zip(obs[:, 0].tolist(), pi.tolist(), targets.tolist()))
+        return original(self, obs, legal, pi, targets)
+
+    monkeypatch.setattr(PolicyValue, "losses", observe)
+    for step in range(1, 4):
+        folder = tmp_path / str(step)
+        folder.mkdir()
+        dead = step == 1
+        summary = dict(version="fixture", stage="collect", duration_s=3.5 if dead else 4.,
+                       c=1, parent_hash=sha256(checkpoint),
+                       outcome=dict(reason="DeadEnd" if dead else "Arrived", arrived=not dead, hard=False))
+        (folder / "summary.json").write_text(json.dumps(summary))
+        with (folder / "decisions.jsonl").open("w") as stream:
+            for i in range(8):
+                terminal = dead and i == 7
+                row = dict(obs=[step * 10 + i], legal=[True]*15, applied=not terminal,
+                           elapsed_s=i/2, action=None if terminal else step, dead_end=terminal,
+                           pi=None if terminal else [float(j == step) for j in range(15)])
+                print(json.dumps(row), file=stream)
+        seen.clear()
+        checkpoint = fit([folder], folder / "update", contract, config,
+                         parent=checkpoint, c=1, replay=replay)
+        report = json.loads(checkpoint.with_name("training.json").read_text())
+        stats = report["replay"]
+        assert stats["pool_samples"] == min(step, 2) * 8
+        assert [s["round"] for s in stats["sources"]] == list(range(max(1, step-1), step+1))
+        assert stats["sources"][-1]["parent_hash"] == summary["parent_hash"]
+        assert len(seen) == 16 and len(stats["epochs"]) == 2
+        for epoch, counts in enumerate(stats["epochs"]):
+            rows = seen[epoch*8:(epoch+1)*8]
+            assert len({x for x, _, _ in rows}) == counts["samples"] == 8
+            assert counts["historical_samples"] == sum(x < step*10 for x, _, _ in rows)
+            assert counts["failure_samples"] == sum(x < 20 for x, _, _ in rows)
+            assert counts["policy_samples"] == sum(x != 17 for x, _, _ in rows)
+        assert {int(x)//10 for x, _, _ in seen} == {step, max(1, step-1)}
+        for x, pi, target in seen:
+            assert sum(pi) == (x != 17)
+            if x != 17:
+                assert pi[int(x)//10] == 1
+            if x < 20:
+                assert target == [0., 1.]
+            else:
+                assert target == pytest.approx([exp(-(4 - x%10/2)/250), 0.])
+    with pytest.raises(ValueError, match="Mixed"):
+        replay.append([], contract.version, 0, "wrong-group")
+
+
+def test_full_history_volume_and_seed_rotation():
+    from src.j2_mcts_v4 import training_schedule
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    seeds = list(range(46101, 46301))
+    schedule = training_schedule(seeds, 60, 10, 42)
+    assert schedule == training_schedule(seeds, 60, 10, 42)
+    assert len(schedule) == 60 and all(len(s) == 10 for s in schedule)
+    assert schedule[:20] != schedule[20:40]
+    for start in (0, 20, 40):
+        assert sorted(s for group in schedule[start:start + 20] for s in group) == seeds
+    with pytest.raises(ValueError):
+        training_schedule(seeds, 60, 13, 42)
+    with pytest.raises(ValueError):
+        ReplayWindow(volume=0)
+    replay = ReplayWindow(volume=10)
+    total = draws = 0
+    for step in range(1, 61):
+        n = 3 + step % 3
+        replay.append([torch.arange(n)], "version", 1, str(step))
+        ids = replay.draw(torch.Generator().manual_seed(42 + step)).tolist()
+        assert len(ids) == len(set(ids)) == n + min(total, 9 * n)
+        assert sorted(i for i in ids if i >= total) == list(range(total, total + n))
+        total += n
+        draws += len(ids)
+    assert len(replay.history) == 60 and sum(s["cumulative_draws"] for s in replay.sources) == draws
+
+
+def test_deep_search_respects_budget_and_records_selected_paths():
+    from dataclasses import replace
+    from src.j2_mcts_v4 import decision_metrics
+
+    config = replace(tree().config, max_depth=20)
+    with pytest.raises(ValueError, match="max_depth"):
+        replace(config, max_depth=0)
+    search = Search(node(1), config)
+    for k in range(21):
+        ticket = search.reserve(k)
+        depth = min(20, k + 1)
+        assert len(ticket.path) == depth
+        search.complete(k, [5]*depth, child=node(1, str(depth)), value=Value(1, 0))
+    assert search.spent == 1150 and search.reserve(21) is None
+    result = search.decision()
+    assert result["selected_depths"] == result["depths"] and result["depths"][20] == 2
+    stats = decision_metrics([dict(result, submitted_wall_s=.1)], vars(config))
+    assert stats["max_depth"] == 20 and stats["beyond_12_fraction"] == 1
+    assert stats["reached_depth_limit_fraction"] == 1
+    assert stats["mean_selected_depth"] == pytest.approx(230/21)
+
+
+def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from src import j2_mcts_v4 as entry
+    from src.agents.j2_mcts_v4 import PolicyValue
+
+    contract = SimpleNamespace(version="fixture", obs_dim=2)
+    monkeypatch.setattr(entry, "contract_for", lambda name: contract)
+    initial = tmp_path / "initial.pt"
+    torch.save(dict(version="fixture", obs_dim=2, model=PolicyValue(2).state_dict()), initial)
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps(dict(tier="Medium", files={str(i): {} for i in [1, 2, 3, 22001]})))
+    state = dict(seed=4, obs=[1., 0.], legal=[True]*15)
+    probes = tmp_path / "fixed.json"
+    probes.write_text(json.dumps(dict(version="fixture", states=[
+        dict(state, lead_s=1, failed=True), dict(state, lead_s=1, failed=False), dict(state, side=2)])))
+    spec = dict(stage="iterate", contract="fixture", seeds=[1, 2], traffic_index=str(index),
+                traffic="archive", binary="binary", environments=2, checkpoint=str(initial),
+                rounds=4, episodes_per_round=1, replay_volume=10, probes=str(probes),
+                validation=dict(every=2, seeds=[3]), search=dict(vars(tree().config), max_depth=20),
+                fit=dict(optimizer="Adam", lr=.0003, epochs=1, batch_size=2, weights=[1., 1., 1.], seed=42))
+    for seed in (1, 22001, 99):
+        with pytest.raises(ValueError, match="Validation"):
+            entry.run(dict(spec, validation=dict(every=1, seeds=[seed])), tmp_path / "bad")
+    with pytest.raises(ValueError, match="epochs"):
+        entry.run(dict(spec, fit=dict(spec["fit"], epochs=5)), tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+    validations = []
+
+    def launch(folder):
+        job = json.loads(folder.with_suffix(".json").read_text())
+        assert job["search"]["max_depth"] == 20
+        assert entry.sha256(job["checkpoint"]) == job["parent_hash"]
+        if job["stage"] == "evaluate":
+            assert job["seed"] == 3 and "root_noise" not in job
+            assert Path(job["checkpoint"]) == folder.parent.parent / "update/model.pt"
+            validations.append(folder.parent.parent.name)
+        else:
+            assert job["seed"] != 3 and job["stage"] == "collect"
+        folder.mkdir()
+        summary = dict(stage=job["stage"], seed=job["seed"], version=contract.version, duration_s=.5,
+                       parent_hash=job["parent_hash"], c=1, disposition="Arrived", metrics={"collision_frames": 0},
+                       outcome=dict(reason="Arrived", arrived=True, hard=False))
+        (folder / "summary.json").write_text(json.dumps(summary))
+        row = dict(state, elapsed_s=0., action=1, pi=[0., 1.] + [0.]*13, applied=True, submitted_wall_s=.3,
+                   microsteps=5, completed=1, depths={1: 1}, selected_depths={1: 1}, coverage=.5,
+                   root_stats={1: {"n": 1}})
+        (folder / "decisions.jsonl").write_text(json.dumps(row))
+
+    monkeypatch.setattr(entry, "launch", launch)
+    entry.run(spec, tmp_path / "run")
+    assert validations == ["round-2", "round-4"]
+    update = tmp_path / "run/round-4/update"
+    stats = json.loads((update / "training.json").read_text())["replay"]
+    assert stats["pool_samples"] == 4 and stats["epochs"][0]["historical_samples"] == 3
+    assert [s["cumulative_draws"] for s in stats["sources"]] == [4, 3, 2, 1]
+    report = json.loads((update / "probes.json").read_text())["current"]
+    assert report["risk"][0]["f_auroc"] == .5 and len(report["lateral"]) == 1
+    assert report["kl_previous_to_current"] is not None
+    assert json.loads((update.parent / "validation/results.json").read_text())["lateral_visit_fraction"] == 1
 
 
 def test_j2_live_observation_and_mask_are_read_only(monkeypatch):

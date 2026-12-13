@@ -1,6 +1,7 @@
 """DAROM-MCTS V4-A: replay verified demonstrations, iterate, or evaluate frozen weights."""
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict
@@ -26,7 +27,7 @@ from src.experiment_tracking import atomic_json, evaluation_fingerprint, sha256
 from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_macro,
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
-from src.j2_mcts_v4_train import FitConfig, fit
+from src.j2_mcts_v4_train import FitConfig, FixedProbes, ReplayWindow, fit
 from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig
 
 if _affinity is not None:
@@ -239,6 +240,51 @@ def launch(folder):
                     "--replay-backend", "fork"], check=True)
 
 
+def decision_metrics(decisions, config):
+    """Summarize new paths only. Root visits and coverage include inherited work."""
+    depths, selected = Counter(), Counter()
+    maxima = []
+    searches = steps = at_limit = lateral = visited = 0
+    coverage = 0.
+    times = []
+    for row in decisions:
+        times.append(row["submitted_wall_s"])
+        if config is None:
+            continue
+        searches += row["completed"]
+        steps += row["microsteps"]
+        at_limit += row["completed"] == config["searches"]
+        if row.get("depths"):
+            depths.update({int(k): v for k, v in row["depths"].items()})
+            maxima.append(max(map(int, row["depths"])))
+        selected.update({int(k): v for k, v in row.get("selected_depths", {}).items()})
+        coverage += row.get("coverage", 0.)
+        edges = [edge for i, edge in row.get("root_stats", {}).items() if ACTION_ORDER[int(i)][1]]
+        if edges:
+            lateral += 1
+            visited += any(edge["n"] for edge in edges)
+
+    if config is None:
+        return dict(latency=latency(times))
+    count = len(times)
+
+    def mean_depth(hist):
+        return sum(k * v for k, v in hist.items()) / sum(hist.values()) if hist else None
+
+    return dict(latency=latency(times), mean_completed_searches=searches / count if count else None,
+                mean_microsteps=steps / count if count else None,
+                reached_search_limit_fraction=at_limit / count if count else None,
+                depth_histogram=dict(depths), mean_depth=mean_depth(depths),
+                max_depth=max(maxima, default=None), decisions_with_paths=len(maxima),
+                mean_max_depth=sum(maxima) / len(maxima) if maxima else None,
+                beyond_12_fraction=sum(k > 12 for k in maxima) / count if count else None,
+                reached_depth_limit_fraction=sum(k == config["max_depth"] for k in maxima) / count if count else None,
+                selected_depth_histogram=dict(selected), mean_selected_depth=mean_depth(selected),
+                mean_root_coverage=coverage / count if count else None,
+                lateral_legal_roots=lateral, lateral_visited_roots=visited,
+                lateral_visit_fraction=visited / lateral if lateral else None)
+
+
 def collect(base, folder, seeds, index, environments, native=None):
     folder.mkdir(parents=True, exist_ok=False)
     episodes = []
@@ -252,19 +298,12 @@ def collect(base, folder, seeds, index, environments, native=None):
         list(executor.map(launch, episodes))
     wall = perf_counter() - start
     rows = [json.loads((p / "summary.json").read_text()) for p in episodes]
-    times = []
-    searches = microsteps = at_limit = 0
-    evaluating = base["stage"] == "evaluate"
-    for path in episodes:
-        with (path / "decisions.jsonl").open() as stream:
-            for decision in map(json.loads, stream):
-                if not decision["applied"]:
-                    continue
-                times.append(decision["submitted_wall_s"])
-                if evaluating:
-                    searches += decision["completed"]
-                    microsteps += decision["microsteps"]
-                    at_limit += decision["completed"] == base["search"]["searches"]
+    def applied():
+        for path in episodes:
+            with (path / "decisions.jsonl").open() as stream:
+                yield from (row for row in map(json.loads, stream) if row["applied"])
+
+    metrics = decision_metrics(applied(), base.get("search"))
     complete = sum(r["outcome"] is not None for r in rows)
     arrived = sum(bool(r["outcome"] and r["outcome"]["arrived"]) for r in rows)
     collisions = sum(r["metrics"]["collision_frames"] > 0 for r in rows)
@@ -272,17 +311,45 @@ def collect(base, folder, seeds, index, environments, native=None):
                   dead_end_episodes=sum(r["disposition"] == "DeadEnd" for r in rows),
                   arrival_rate=arrived/len(rows), collisions=collisions, collision_rate=collisions/len(rows),
                   dispositions={r["seed"]: r["disposition"] for r in rows},
-                  wall_s=wall, complete_per_hour=complete * 3600 / wall, latency=latency(times))
-    if evaluating:
-        n = len(times)
-        report.update(search=base["search"], parent_hash=base["parent_hash"],
-                      mean_completed_searches=searches / n if n else None,
-                      mean_microsteps=microsteps / n if n else None,
-                      reached_search_limit_fraction=at_limit / n if n else None)
+                  wall_s=wall, complete_per_hour=complete * 3600 / wall, **metrics)
+    if "search" in base:
+        report.update(search=base["search"], parent_hash=base["parent_hash"])
     if native:
         report["paired"] = paired_native(rows, native, index["files"])
     atomic_json(folder / "results.json", report)
     return episodes
+
+
+def training_schedule(seeds, rounds, per_round, seed):
+    if type(rounds) is not int or rounds < 1:
+        raise ValueError("Positive round count required")
+    if not seeds:
+        raise ValueError("A training seed pool is required")
+    if per_round is None:
+        return [seeds] * rounds
+    if type(per_round) is not int or per_round < 1 or len(seeds) % per_round:
+        raise ValueError("episodes_per_round must evenly divide the training seed pool")
+    rng = default_rng(seed)
+    schedule = []
+    while len(schedule) < rounds:
+        cycle = rng.permutation(seeds).tolist()
+        schedule.extend(cycle[i:i+per_round] for i in range(0, len(cycle), per_round))
+    return schedule[:rounds]
+
+
+def development_config(spec):
+    dev = spec["validation"]
+    every, seeds = dev["every"], dev["seeds"]
+    if type(every) is not int or not 1 <= every <= spec["rounds"]:
+        raise ValueError("Invalid validation interval")
+    path = Path(dev.get("traffic_index", spec["traffic_index"]))
+    index = json.loads(path.read_text())
+    if (index["tier"] != "Medium" or not seeds or len(set(seeds)) != len(seeds)
+            or set(seeds).intersection(spec["seeds"]) or set(seeds).intersection(FORMAL_SEEDS)
+            or any(type(s) is not int or s < 0 or str(s) not in index["files"] for s in seeds)):
+        raise ValueError("Validation needs distinct archived seeds outside training and formal evaluation")
+    return dict(every=every, seeds=seeds, traffic=dev.get("traffic", spec["traffic"]),
+                traffic_index=str(path), input_hash=sha256(path)), index
 
 
 def run(spec, output):
@@ -307,20 +374,37 @@ def run(spec, output):
     fit_config = FitConfig(**spec["fit"]) if stage != "evaluate" else None
     if stage == "iterate":
         noise = RootNoise(**spec.get("root_noise", {}))
+        if "replay_volume" in spec:
+            if "replay_rounds" in spec or fit_config.epochs != 1:
+                raise ValueError("replay_volume requires fit.epochs=1 and no replay_rounds")
+            replay = ReplayWindow(volume=spec["replay_volume"])
+        else:
+            replay = ReplayWindow(spec.get("replay_rounds", 10))
+            spec = dict(spec, replay_rounds=replay.history.maxlen)
         if type(fit_config.seed) is not int or fit_config.seed < 0 or min(seeds) < 0:
             raise ValueError("Training and traffic seeds must be nonnegative integers")
-        spec = dict(spec, root_noise=asdict(noise))
+        schedule = training_schedule(seeds, spec["rounds"], spec.get("episodes_per_round"), fit_config.seed)
+        spec = dict(spec, root_noise=asdict(noise), seed_schedule=schedule)
+        probes = None
+        if "probes" in spec:
+            probes = FixedProbes(spec["probes"], contract)
+            spec["probes_hash"] = sha256(spec["probes"])
+        dev = None
+        if "validation" in spec:
+            dev, dev_index = development_config(spec)
+            spec["validation"] = dev
         job.update(root_noise=spec["root_noise"], training_seed=fit_config.seed)
     elif "root_noise" in spec:
         raise ValueError("Root noise is only supported during policy iteration")
+    elif {"replay_rounds", "replay_volume", "episodes_per_round", "validation", "probes"} & spec.keys():
+        raise ValueError("Replay, training schedule and validation require policy iteration")
     if stage == "expert":
         job["expert"] = spec["expert"]
     else:
         settings = SearchConfig(**spec["search"])
+        spec = dict(spec, search=asdict(settings))
         checkpoint = Path(spec["checkpoint"])
         job.update(checkpoint=str(checkpoint), parent_hash=sha256(checkpoint), search=asdict(settings))
-        if stage == "iterate" and spec["rounds"] < 1:
-            raise ValueError("Positive round count required")
         if stage == "evaluate":
             if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
                 raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
@@ -335,11 +419,17 @@ def run(spec, output):
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
         fit(paths, output / "initial", contract, fit_config)
     elif stage == "iterate":
-        for step in range(1, spec["rounds"] + 1):
+        for step, round_seeds in enumerate(schedule, 1):
             folder = output / f"round-{step}"
             job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
-            paths = collect(job, folder, seeds, index, spec["environments"])
-            checkpoint = fit(paths, folder / "update", contract, fit_config, parent=checkpoint, c=settings.c)
+            paths = collect(job, folder, round_seeds, index, spec["environments"])
+            checkpoint = fit(paths, folder / "update", contract, fit_config,
+                             parent=checkpoint, c=settings.c, replay=replay, probes=probes)
+            if dev is not None and step % dev["every"] == 0:
+                evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
+                                  contract=job["contract"], checkpoint=str(checkpoint),
+                                  parent_hash=sha256(checkpoint), search=asdict(settings))
+                collect(evaluation, folder / "validation", dev["seeds"], dev_index, 1)
     else:
         for limit in EVALUATION_SEARCHES:
             evaluation = dict(job, search=dict(job["search"], searches=limit))

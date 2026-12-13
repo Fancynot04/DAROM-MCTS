@@ -4,7 +4,7 @@ DAROM-MCTS 使用蒙特卡洛树搜索（MCTS）控制 SUMO 中的单辆 Ego。�
 
 ## V4-A 异步搜索与长期价值学习
 
-V4-A 使用独立入口 [src.j2_mcts_v4](src/j2_mcts_v4.py)。V3-B 的入口和权重要求保持原样。V4-A 沿用 15 个联合动作、每 0.5 秒决策、每层最多 5 个 0.1 秒 SUMO 微步。每条路径最多 12 层，遇到新叶子直接估值。没有树外 Rollout、额外后备制动验证、TTC 奖励或强制 500 ms 截止。
+V4-A 使用独立入口 [src.j2_mcts_v4](src/j2_mcts_v4.py)。V3-B 的入口和权重要求保持原样。V4-A 沿用 15 个联合动作、每 0.5 秒决策、每层最多 5 个 0.1 秒 SUMO 微步。路径深度由 `search.max_depth` 控制，默认 12 层，遇到新叶子直接估值。没有树外 Rollout、额外后备制动验证、TTC 奖励或强制 500 ms 截止。
 
 ### O3 → D3 观测与终局第一版
 
@@ -54,7 +54,40 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 
 父进程按 PUCT 选路，预留一次搜索和整条路径的微步数，返回后按实际推进结算。未扩展叶子在途时改选其他可用路径，完成或中断均撤销虚拟损失。空闲仿真槽可在其他叶子等待推理时接新任务。独立推理进程满批或到达等待时间即返回。根指纹 `root_state` 与合法掩码均匹配时才继承已执行动作的子树。继承访问计入 π，当前周期的预算只计新增搜索。访问数并列时依次比较 Q 和原动作顺序。
 
-共享两层 256 单元 ReLU 网络，策略头屏蔽非法项，价值头输出两个 Sigmoid 分量。按完整回合结局 z 和剩余仿真秒数训练 `S = z exp(−(T−t)/250)`、`F = 1−z`。回传每条边时仅对 S 乘以 `exp(−Δt/250)`，以 `S−cF` 更新 Q。逐轮继承权重，每轮用当轮完整轨迹拟合 π、S、F。中断不生成样本，不引入历史回放或模型晋升门槛。
+共享两层 256 单元 ReLU 网络，策略头屏蔽非法项，价值头输出两个 Sigmoid 分量。按完整回合结局 z 和剩余仿真秒数训练 `S = z exp(−(T−t)/250)`、`F = 1−z`。回传每条边时仅对 S 乘以 `exp(−Δt/250)`，以 `S−cF` 更新 Q。逐轮继承权重。中断不生成样本，不引入模型晋升门槛。
+
+策略迭代时 π、S、F 共用同一批状态，保留采集时的搜索分布和整条轨迹的终局标签，不按成败分层。当轮没有有效样本时停止并报错。每次启动独立建池，外部检查点只提供初始权重。以下两种模式互斥。
+
+- **全历史回放**。设置顶层 `replay_volume=10` 和 `fit.epochs=1`，保留本次运行全部经验。当轮新增 N 个有效状态、此前有 H 个状态时，使用全部 N 个新状态，再从历史状态中等概率无放回抽取 `min(9N, H)` 个，合并打乱后分批更新。首轮只学习新数据一次。10 是总样本量相对新增量的上限。不同轮次的同一交通种子按独立轨迹保留。
+- **滑动窗口**。未指定 `replay_volume` 时使用 `replay_rounds`（默认 10，含当轮）。每个 epoch 从窗口中无放回均匀抽取 N 个状态，设为 1 只使用当轮经验。
+
+#### 全历史实验配置（V4-A-DP-FR）
+
+在 `iterate` 配置中合并以下字段，同时提供初始权重、交通归档和包含 200 个不同训练种子的 `seeds`。示例开发种子须在实际索引中存在。可在 `validation` 中另指定 `traffic` 和 `traffic_index`。
+
+```json
+{
+  "rounds": 60, "episodes_per_round": 10, "environments": 2,
+  "replay_volume": 10,
+  "fit": {"optimizer": "Adam", "lr": 0.0003, "batch_size": 256, "epochs": 1,
+          "weights": [1, 1, 1], "seed": 42},
+  "root_noise": {"epsilon": 0.15, "alpha": 0.3},
+  "search": {"workers": 16, "searches": 128, "microsteps": 1200, "max_depth": 20,
+             "c": 1, "exploration": 1.5, "virtual_loss": 1, "batch_size": 8, "wait_ms": 1},
+  "validation": {"every": 5, "seeds": [46401, 46402, 46403, 46404, 46405,
+                                      46406, 46407, 46408, 46409, 46410]}
+}
+```
+
+`episodes_per_round` 须整除种子池大小。每遍用 `fit.seed` 初始化的同一随机流重新打乱，示例的 60 轮恰好遍历 3 次。省略该字段时每轮沿用原始种子列表。`manifest.json` 中的 `spec.seed_schedule` 记录实际轮次顺序。
+
+可选的 `validation` 在指定轮次更新后，用新模型、单环境、原搜索预算、无根噪声运行固定开发集。输出位于 `round-N/validation`，不进入训练和模型选择。开发种子不得与训练种子或正式保留集重叠。正式评估独立运行 `evaluate`，指定 `round-60/update/model.pt`、同样的 `search.max_depth=20` 和完整保留集，自动执行 128、64、32 三档。
+
+每轮 `update/training.json` 的 `samples` 和 `policy_samples` 只计当轮新增样本。`replay.sources` 按采集轮次记录模型哈希、回合种子、终局、样本数及该轮样本的累计抽取总次数。`replay.epochs` 记录实际更新步数和新旧、策略有效、失败样本数量。`pool_dead_end_samples` 包含所有 DeadEnd 轨迹的全程状态。
+
+可选顶层 `probes` 指向固定观测 JSON，含 `version`（观测版本）及 `states` 数组。每条提供 `seed`、`obs`、布尔掩码 `legal`。风险样本另填 `lead_s` 和布尔值 `failed`，成功对照使用对应失败样本的提前秒数。换道样本另填 `side`（1 右、2 左）。禁止正式保留种子。首轮同时测量初始权重，逐轮在 `update/probes.json` 记录两类状态的 S/F 均值、F 的 AUROC、目标方向概率、策略熵和上一轮到当前轮的 KL。固定训练轨迹用于诊断遗忘，泛化表现单独看开发集。
+
+训练和评估的 `results.json` 按已提交决策统计深度、超过 12 层的比例、深度触顶比例、根覆盖率和允许换道时访问过横向动作的比例。深度直方图只统计本周期完成的路径，`selected_depth_histogram` 只计首动作与最终选择相同的路径。根覆盖率和横向访问包括继承访问。
 
 第一版实验采用上述 204 维观测和六种任务终局。主组取 `c=1`，失败回报为 −1。消融组取 `c=0`，失败回报为 0。两组都训练 S 和 F，使用同一份 V3-B 预训练权重初始化，分别迭代，在相同交通种子和搜索预算下配对评估。比较严格到达率、碰撞率、双方均到达时的行程时间和决策时延，单列无有效动作及计算中断回合。
 
@@ -89,7 +122,7 @@ python -B -m src.j2_mcts_v4 --config /path/to/run.json --output /path/to/new-out
 | stage | 输入及输出 |
 | --- | --- |
 | `expert` | `expert` 指向含各交通种子目录的已完成 V3-B 归档。按 `decisions.jsonl` 回放，核对 `summary.json`、步号和终局。仅以 `verified_feasible` 的已执行动作监督策略。配置 `fit`，输出 `initial/model.pt`。 |
-| `iterate` | `checkpoint` 指向初始模型，另传 `rounds`、`search`、`fit`。可用顶层 `"root_noise": {"epsilon": 0.15, "alpha": 0.3}` 设置噪声。每轮生成 `round-N/update/model.pt` 和训练损失。不同 c 使用独立运行目录。 |
+| `iterate` | `checkpoint` 指向初始模型，另传 `rounds`、`search`、`fit`。可选回放、种子轮换、根噪声、固定观测和开发验证设置见上文。每轮生成 `round-N/update/model.pt` 和训练损失。不同 c 使用独立运行目录。 |
 | `evaluate` | 传 `checkpoint` 和基准 `search`（`searches=128`、`microsteps=1200`）。一次运行自动生成 `search-128/`、`search-64/`、`search-32/` 三套结果。可用 `native` 指向同种子 Native 归档，只在双方到达时计算行程时间差。 |
 
 - `search` 必填 `workers`（8/16/32）、`searches`（基准 128）、`microsteps`（基准 1200）、`c`、`exploration`、`virtual_loss`、`batch_size`（推理批量）和 `wait_ms`（首个叶子开始等待的毫秒数）。

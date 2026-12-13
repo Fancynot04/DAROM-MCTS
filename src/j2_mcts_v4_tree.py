@@ -56,6 +56,9 @@ class DrivingContract(Protocol):
         ...
 
 
+MAX_DEPTH = 12  # Default for existing V4-A configurations.
+
+
 @dataclass(frozen=True)
 class SearchConfig:
     workers: int
@@ -66,8 +69,11 @@ class SearchConfig:
     virtual_loss: float
     batch_size: int
     wait_ms: float
+    max_depth: int = MAX_DEPTH
 
     def __post_init__(self):
+        if type(self.max_depth) is not int or self.max_depth < 1:
+            raise ValueError("max_depth must be a positive integer")
         if any(type(x) is not int for x in (self.workers, self.c, self.searches, self.microsteps, self.batch_size)):
             raise ValueError("Search counts and c must be integers")
         if self.workers not in (8, 16, 32) or self.c not in (0, 1):
@@ -77,9 +83,6 @@ class SearchConfig:
         for x in (self.exploration, self.virtual_loss, self.wait_ms):
             if not isfinite(x) or x < 0:
                 raise ValueError("Search parameters must be finite and non-negative")
-
-
-MAX_DEPTH = 12
 
 
 @dataclass
@@ -155,6 +158,7 @@ class Search:
     root_priors: dict[int, float] | None = None
     pending: dict[int, Ticket] = field(default_factory=dict)
     depths: Counter = field(default_factory=Counter)
+    action_depths: dict[int, Counter] = field(default_factory=dict)
     spent: int = 0
     completed: int = 0
     reserved: int = 0
@@ -209,6 +213,7 @@ class Search:
         self.spent += sum(steps)
         self.completed += 1
         self.depths[len(steps)] += 1
+        self.action_depths.setdefault(ticket.actions[0], Counter())[len(steps)] += 1
 
     def reserve(self, key):
         if key in self.pending:
@@ -217,7 +222,7 @@ class Search:
         available = (cfg.microsteps - self.spent - self.reserved) // MACRO_STEPS
         if self.root.dead_end or available < 1 or self.completed + len(self.pending) >= cfg.searches:
             return None
-        ticket = self._select(self.root, min(available, MAX_DEPTH))
+        ticket = self._select(self.root, min(available, cfg.max_depth))
         if ticket is not None:
             self.pending[key] = ticket
             self.reserved += ticket.cost
@@ -240,7 +245,7 @@ class Search:
             edge = node.edges[i]
             if edge.dead_end:
                 continue
-            if edge.child is None or depth + 1 == MAX_DEPTH:
+            if edge.child is None or depth + 1 == self.config.max_depth:
                 if edge.pending:
                     continue
                 return Ticket((i,), (edge,))
@@ -264,7 +269,8 @@ class Search:
                     dead_end_removed_visits=sum(e.n for e in edges.values() if e.dead_end),
                     dead_end_early_stop=(self.root.dead_end and self.completed < self.config.searches
                                          and self.spent + MACRO_STEPS <= self.config.microsteps),
-                    depths=dict(self.depths), coverage=sum(e.n > 0 for e in edges.values()) / max(1, len(edges)),
+                    depths=dict(self.depths), selected_depths=dict(self.action_depths.get(selected, {})),
+                    coverage=sum(e.n > 0 for e in edges.values()) / max(1, len(edges)),
                     root_stats={i: dict(n=e.n, q=e.q, prior=e.prior,
                                         search_prior=self.root_priors[i] if self.root_priors is not None else e.prior,
                                         rejected=e.dead_end)
