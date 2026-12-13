@@ -1,4 +1,4 @@
-"""V4-A search math. Only the parent owns tree state and reservations."""
+"""V4 search math. Only the parent owns tree state and reservations."""
 
 from collections import Counter
 from dataclasses import dataclass, field
@@ -6,6 +6,7 @@ from math import exp, isfinite, sqrt
 from typing import Protocol
 
 from src.j2_mcts import ACTION_ORDER, DT, MACRO_STEPS
+from src.j2_mcts_v4b import Halving, improved_policy, scores
 
 
 @dataclass(frozen=True)
@@ -70,8 +71,22 @@ class SearchConfig:
     batch_size: int
     wait_ms: float
     max_depth: int = MAX_DEPTH
+    root_mode: str = "puct"
+    c_visit: float = 50.
+    c_scale: float = 1.
+    verify_fraction: float = 0.
+    q_shrinkage: float = 0.
+    policy_target: str = "visits"
 
     def __post_init__(self):
+        if self.root_mode not in ("puct", "score", "halving") or self.policy_target not in ("visits", "completed_q"):
+            raise ValueError("Unknown root mode or policy target")
+        if self.verify_fraction and self.root_mode != "halving":
+            raise ValueError("Depth verification needs halving")
+        if self.q_shrinkage and self.root_mode == "puct":
+            raise ValueError("Shrinkage requires score-based selection")
+        if not 0 <= self.verify_fraction < 1:
+            raise ValueError("Invalid verification fraction")
         if type(self.max_depth) is not int or self.max_depth < 1:
             raise ValueError("max_depth must be a positive integer")
         if any(type(x) is not int for x in (self.workers, self.c, self.searches, self.microsteps, self.batch_size)):
@@ -80,7 +95,8 @@ class SearchConfig:
             raise ValueError("Expected 8/16/32 workers and c in {0, 1}")
         if min(self.searches, self.batch_size) < 1 or self.microsteps < MACRO_STEPS:
             raise ValueError("Invalid search or inference budget")
-        for x in (self.exploration, self.virtual_loss, self.wait_ms):
+        for x in (self.exploration, self.virtual_loss, self.wait_ms,
+                  self.c_visit, self.c_scale, self.q_shrinkage):
             if not isfinite(x) or x < 0:
                 raise ValueError("Search parameters must be finite and non-negative")
 
@@ -110,6 +126,7 @@ class Node:
     fingerprint: str
     edges: dict[int, Edge]
     dead_end: bool = False
+    value: Value | None = None
 
     @classmethod
     def expand(cls, fingerprint, legal, priors):
@@ -164,6 +181,13 @@ class Search:
     reserved: int = 0
     dead_end_nodes: int = 0
     dead_end_max_propagation_depth: int = 0
+    gumbel: dict[int, float] = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.inherited = {i: e.n for i, e in self.root.edges.items()}
+        self.halving = Halving(self) if self.config.root_mode == "halving" else None
+        if (self.config.q_shrinkage or self.config.policy_target == "completed_q") and self.root.value is None:
+            raise ValueError("Root value required for mixed estimates")
 
     def release(self, key):
         ticket = self.pending.pop(key)
@@ -195,6 +219,7 @@ class Search:
                 raise ValueError("Incomplete leaf")
             if last.terminal or (last.child and last.child.fingerprint != child.fingerprint):
                 raise RuntimeError("Replayed leaf disagrees with tree")
+            child.value = value
             last.child = last.child or child
         for edge, count in reversed(list(zip(path, steps))):
             value = value.earlier(count * DT)
@@ -210,6 +235,11 @@ class Search:
                 parent.dead_end = True
                 self.dead_end_nodes += 1
                 self.dead_end_max_propagation_depth = max(self.dead_end_max_propagation_depth, depth)
+        if self.halving and self.halving.verify:
+            # Continue the newly expanded line on the next visit to this finalist.
+            # Reset at a terminal or horizon instead of replaying it for more votes.
+            self.halving.prefix[ticket.actions[0]] = (
+                ticket.actions if outcome is None and len(path) < self.config.max_depth else ())
         self.spent += sum(steps)
         self.completed += 1
         self.depths[len(steps)] += 1
@@ -222,7 +252,8 @@ class Search:
         available = (cfg.microsteps - self.spent - self.reserved) // MACRO_STEPS
         if self.root.dead_end or available < 1 or self.completed + len(self.pending) >= cfg.searches:
             return None
-        ticket = self._select(self.root, min(available, cfg.max_depth))
+        ticket = (self.halving.select(self) if self.halving else
+                  self._select(self.root, min(available, cfg.max_depth)))
         if ticket is not None:
             self.pending[key] = ticket
             self.reserved += ticket.cost
@@ -230,7 +261,20 @@ class Search:
                 edge.pending += 1
         return ticket
 
-    def _select(self, node, remaining, depth=0):
+    def _descend(self, i, edge, remaining, depth, prefix=()):
+        if edge.dead_end:
+            return None
+        if edge.child is None or depth + 1 == self.config.max_depth:
+            if not edge.pending:
+                return Ticket((i,), (edge,))
+        elif remaining > 1:
+            continuation = prefix[1:] if prefix and prefix[0] == i else ()
+            suffix = self._select(edge.child, remaining - 1, depth + 1, continuation)
+            if suffix:
+                return Ticket((i, *suffix.actions), (edge, *suffix.path))
+        return None
+
+    def _select(self, node, remaining, depth=0, prefix=()):
         cfg = self.config
         scale = cfg.exploration * sqrt(max(1, sum(e.n + e.pending for e in node.edges.values())))
 
@@ -241,18 +285,15 @@ class Search:
             prior = self.root_priors[i] if depth == 0 and self.root_priors is not None else edge.prior
             return q + scale * prior / (1 + total)
 
-        for i in sorted(node.edges, key=score, reverse=True):
-            edge = node.edges[i]
-            if edge.dead_end:
-                continue
-            if edge.child is None or depth + 1 == self.config.max_depth:
-                if edge.pending:
-                    continue
-                return Ticket((i,), (edge,))
-            if remaining > 1:
-                suffix = self._select(edge.child, remaining - 1, depth + 1)
-                if suffix:
-                    return Ticket((i, *suffix.actions), (edge, *suffix.path))
+        # Deeper verification follows the last expansion, then resumes PUCT.
+        order = sorted(node.edges, key=score, reverse=True)
+        if prefix and prefix[0] in node.edges:
+            order.remove(prefix[0])
+            order.insert(0, prefix[0])
+        for i in order:
+            ticket = self._descend(i, node.edges[i], remaining, depth, prefix)
+            if ticket:
+                return ticket
         return None
 
     def decision(self):
@@ -261,7 +302,18 @@ class Search:
         total = sum(e.n for e in valid.values())
         visits = [valid[i].n if i in valid else 0 for i in range(len(ACTION_ORDER))]
         selected = max(valid, key=lambda i: (valid[i].n, valid[i].q, -i), default=None)
-        return dict(action=selected, pi=[n / total for n in visits] if total else None,
+        pi = [n / total for n in visits] if total else None
+        extra = {}
+        if self.config.root_mode != "puct" or self.config.policy_target == "completed_q":
+            ranking, targets, mix = scores(self)
+            candidates = self.halving.candidates(valid) if self.halving else list(valid)
+            if self.config.root_mode != "puct":
+                selected = max(candidates, key=lambda i: (ranking[i], valid[i].n, -i), default=None)
+            if targets and total:
+                pi = improved_policy(targets, len(visits))
+            extra = dict(root_scores=ranking, mixed_value=mix, gumbel=self.gumbel,
+                         finalists=candidates, phases=self.halving.history if self.halving else [])
+        return dict(action=selected, pi=pi, **extra,
                     visits=visits, completed=self.completed, microsteps=self.spent,
                     dead_end=self.root.dead_end, dead_end_nodes=self.dead_end_nodes,
                     dead_end_max_propagation_depth=self.dead_end_max_propagation_depth,
@@ -272,6 +324,8 @@ class Search:
                     depths=dict(self.depths), selected_depths=dict(self.action_depths.get(selected, {})),
                     coverage=sum(e.n > 0 for e in edges.values()) / max(1, len(edges)),
                     root_stats={i: dict(n=e.n, q=e.q, prior=e.prior,
+                                        inherited=self.inherited[i], new=e.n-self.inherited[i],
+                                        depths=dict(self.action_depths.get(i, {})),
                                         search_prior=self.root_priors[i] if self.root_priors is not None else e.prior,
                                         rejected=e.dead_end)
                                 for i, e in edges.items()})

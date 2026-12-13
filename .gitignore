@@ -93,7 +93,8 @@
 
 !/src/j2_mcts_fork.py
 
-# V4-A implementation and regression tests.
+# V4 implementation and regression tests.
+!/src/j2_mcts_v4b.py
 !/src/agents/j2_mcts_v4.py
 !/src/j2_mcts_v4_tree.py
 !/src/j2_mcts_v4_contract.py

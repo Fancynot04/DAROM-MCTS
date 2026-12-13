@@ -209,7 +209,9 @@ def test_value_only_gradient_with_mask():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
-def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path):
+@pytest.mark.parametrize("mode", ["puct", "halving"])
+def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path, mode):
+    from dataclasses import replace
     import os
     from types import SimpleNamespace
     from src.agents.j2_mcts_v4 import PolicyValue
@@ -244,11 +246,17 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path):
     path = tmp_path / "initial.pt"
     torch.save(dict(model=PolicyValue(2).state_dict(), version="fake", obs_dim=2), path)
     config = tree(steps=120, searches=32).config
+    if mode == "halving":
+        config = replace(config, root_mode=mode, verify_fraction=.4, microsteps=1200,
+                         searches=128, q_shrinkage=4., policy_target="completed_q")
     with inference(path, config, contract) as conn:
         branches = FakeBranches(conn)
         row, child = plan(State("root", (1., 0.), (True,)*15), None, config, branches)
     assert row["completed"] == row["forks"] == sum(row["visits"])
-    assert 0 < row["microsteps"] <= 120 and row["peak_inflight"] <= config.workers
+    assert 0 < row["microsteps"] <= config.microsteps and row["peak_inflight"] <= config.workers
+    if mode == "halving":
+        assert row["phases"][-1]["verify"] and child.value is not None
+        assert sum(row["pi"]) == pytest.approx(1.)
     assert not branches.jobs and child is not None
 
 
@@ -352,7 +360,7 @@ def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, 
         assert report["mean_completed_searches"] == (limit * 2.5) / 3
         assert report["mean_microsteps"] == (limit * 10 + 1200) / 3
         assert report["reached_search_limit_fraction"] == 2 / 3
-        assert report["latency"] == dict(submissions=3, p95_s=.501, p99_s=.501, max_s=.501,
+        assert report["latency"] == dict(submissions=3, p50_s=.5, p95_s=.501, p99_s=.501, max_s=.501,
                                          within_500ms_fraction=2/3, over_500ms=1, over_500ms_fraction=1/3)
     with pytest.raises(ValueError, match="only supported"):
         entry.run(dict(spec, root_noise=dict(epsilon=.15, alpha=.3)), tmp_path / "bad")
@@ -811,3 +819,151 @@ def test_dead_end_value_only_final_state(tmp_path, monkeypatch, prefix):
     samples = list(examples(tmp_path, contract, "collect", "p", 1))
     assert [sum(x[2]) for x in samples] == [1.] * prefix + [0.]
     assert all(x[3] == (0., 1.) for x in samples)
+
+
+def scored_tree(size=3, **kwargs):
+    from dataclasses import replace
+    root = node(size)
+    root.value = Value(.6, .1)
+    config = replace(tree().config, **dict({"root_mode": "halving"}, **kwargs))
+    return Search(root, config)
+
+
+def test_score_changes_decision_and_shrinkage_keeps_raw_q():
+    s = scored_tree(2, root_mode="score")
+    a, b = s.root.edges.values()
+    a.n, a.w, a.prior = 20, 10., .9
+    b.n, b.w, b.prior = 1, .6, .1
+    assert Search(s.root, tree().config).decision()["action"] == 0
+    assert s.decision()["action"] == 1
+    row = Search(s.root, scored_tree(root_mode="score", q_shrinkage=4).config).decision()
+    assert row["mixed_value"] == pytest.approx((.5 + 21*.51)/22)
+    assert row["action"] == 0 and b.q == .6
+    assert row["root_stats"][1]["inherited"] == 1 and row["root_stats"][1]["new"] == 0
+
+
+def test_completed_policy_excludes_proofs_and_noise_but_keeps_unvisited():
+    s = scored_tree(4, policy_target="completed_q", c_scale=.1)
+    a, b, unseen, dead = s.root.edges.values()
+    a.n, a.w, b.n, b.w = 3, 1.5, 1, .4
+    dead.n, dead.w, dead.terminal = 50, 50., Outcome("collision", False, True)
+    row = s.decision()
+    assert row["mixed_value"] == pytest.approx((.5 + 4*.45)/5)
+    assert row["action"] == 0 and row["pi"][2] > 0
+    assert sum(row["pi"]) == pytest.approx(1.) and not any(row["pi"][3:])
+    s.gumbel = {1: 10., 2: 100., 3: 200.}
+    assert s.decision()["action"] == 1 and s.decision()["pi"] == row["pi"]
+    assert s.decision()["root_stats"][3]["rejected"] and unseen.n == 0
+
+
+def test_gumbel_draws_repeat_and_leave_priors_alone():
+    from src.j2_mcts_v4 import training_noise
+    job = dict(stage="collect", seed=1, training_seed=42, round=2,
+               search={"root_mode": "halving"}, root_noise={"gumbel_scale": 1.})
+    draw, root = training_noise(job), node()
+    first = draw(root)
+    assert first == training_noise(job)(root) and first != draw(root)
+    assert root.edges[0].prior == 1. and training_noise(dict(job, stage="evaluate")) is None
+
+
+@pytest.mark.parametrize("size,steps,limit", [(15, 1200, 128), (3, 5, 8), (4, 450, 2), (1, 78, 10)])
+def test_halving_budgets_and_no_repeat_inflight(size, steps, limit):
+    s = scored_tree(size, microsteps=steps, searches=limit, max_depth=20, verify_fraction=.4)
+    key = 0
+    while True:
+        while s.reserve(key):
+            key += 1
+            assert s.spent + s.reserved <= steps and s.completed + len(s.pending) <= limit
+            assert len({t.actions for t in s.pending.values()}) == len(s.pending)
+        if not s.pending:
+            break
+        for k, t in reversed(list(s.pending.items())):
+            s.complete(k, [5]*len(t.path), child=node(10, str(t.actions)), value=Value(.6, .1))
+    row = s.decision()
+    assert row["action"] is not None and row["microsteps"] <= steps
+    assert row["completed"] <= limit and not row["dead_end"]
+    if size == 15:
+        assert [len(p["actions"]) for p in row["phases"]] == [15, 8, 4, 2]
+        assert row["phases"][-1]["start_steps"] <= 720
+        assert row["phases"][-1]["verify"] and max(row["selected_depths"]) >= 7
+        assert row["coverage"] == 1. and row["action"] in row["finalists"]
+
+
+def test_proven_finalists_reopen_eliminated_actions():
+    s = scored_tree(4, searches=8, microsteps=200, verify_fraction=.4)
+    for i in range(4):
+        assert s.reserve(i).actions == (i,)
+    for i in (3, 1, 2):
+        s.complete(i, [5], child=node(), value=Value(.5, .1))
+    assert s.reserve(4) is None  # Wait for the barrier.
+    s.complete(0, [5], child=node(), value=Value(.5, .1))
+    assert s.reserve(4).actions == (0, 0)
+    assert s.reserve(5).actions == (1, 0)
+    for i in (4, 5):
+        s.complete(i, [5, 2], outcome=Outcome("collision", False, True))
+    assert not s.root.dead_end and s.decision()["action"] == 2
+    assert s.reserve(6).actions == (2, 0)
+    assert s.reserve(7).actions == (3, 0)
+    for i in (6, 7):
+        s.complete(i, [5, 3], outcome=Outcome("collision", False, True))
+    assert s.root.dead_end and s.decision()["action"] is s.decision()["pi"] is None
+
+
+def test_frozen_comparison_separates_cohorts_and_matches_arrivals(tmp_path, monkeypatch):
+    import json
+    import src.j2_mcts_v4 as entry
+    index = tmp_path / "traffic.json"
+    index.write_text(json.dumps({"tier": "Medium", "files": {"10": {}, "20": {}}}))
+    checkpoint = tmp_path / "model"
+    checkpoint.write_bytes(b"frozen")
+    calls = []
+
+    def launch(folder):
+        job = json.loads(folder.with_suffix(".json").read_text())
+        arm = folder.parent.name
+        assert job["stage"] == "evaluate" and entry.training_noise(job) is None
+        assert job["parent_hash"] == entry.sha256(checkpoint)
+        cfg = SearchConfig(**job["search"])
+        assert cfg.verify_fraction == (.4 if arm in "DE" else 0.)
+        assert cfg.q_shrinkage == (4 if arm == "E" else 0.)
+        calls.append((job["seed"], arm))
+        folder.mkdir()
+        arrived = job["seed"] == 20 or arm == "E"
+        entry.atomic_json(folder / "summary.json", dict(seed=job["seed"], outcome=dict(arrived=arrived),
+                          duration_s=8 if arm == "E" else 9, disposition="Arrived" if arrived else "DeadEnd",
+                          metrics=dict(collision_frames=0, requested=3, submitted=2, physical_completed=1)))
+        row = dict(applied=True, elapsed_s=5, action=0, completed=1, microsteps=5, submitted_wall_s=.1,
+                   depths={1: 1}, selected_depths={1: 1}, root_stats={0: dict(n=1, q=.3, rejected=False)})
+        (folder / "decisions.jsonl").write_text(json.dumps(row) + "\n")
+
+    monkeypatch.setattr(entry, "launch", launch)
+    spec = dict(stage="compare", traffic_index=str(index), traffic="archive", binary="bin", environments=1,
+                seeds=[10, 20], first_count=1, contract="src.j2_mcts_v4_contract", checkpoint=str(checkpoint),
+                search=vars(tree().config), comparison=dict(verify_fraction=.4, q_shrinkage=4.))
+    entry.run(spec, tmp_path / "out")
+    assert calls == [(s, arm) for s in (10, 20) for arm in "ABCDE"]
+    result = json.loads((tmp_path / "out/through-group-2.json").read_text())
+    assert result["E"]["recovered"] == [10] and result["E"]["paired_delta_s"] == -1
+    assert result["A"]["episodes"][0]["before_dead_end"][0]["q_rank"] == 1
+    assert result["E"]["physical_completed"] == 2
+
+
+@pytest.mark.parametrize("options", [
+    {"root_mode": "unknown"}, {"policy_target": "other"}, {"verify_fraction": 1},
+    {"root_mode": "score", "verify_fraction": .4}, {"q_shrinkage": -1}, {"c_scale": float("nan")},
+])
+def test_invalid_root_options(options):
+    with pytest.raises(ValueError):
+        scored_tree(**options)
+
+
+def test_halving_counts_new_visits_on_reuse_and_releases_on_cancel():
+    s = scored_tree(4)
+    s.root.edges[0].n = 99
+    warm = Search(s.root, s.config)
+    for i in range(4):
+        assert warm.reserve(i).actions == (i,)
+    warm.cancel_all()
+    assert not warm.pending and warm.reserved == 0
+    assert all(e.pending == 0 for e in warm.root.edges.values())
+    assert warm.decision()["root_stats"][0]["new"] == 0

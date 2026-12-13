@@ -1,4 +1,4 @@
-"""DAROM-MCTS V4-A: replay verified demonstrations, iterate, or evaluate frozen weights."""
+"""DAROM-MCTS V4: replay verified demonstrations, iterate, or evaluate frozen weights."""
 
 import argparse
 from collections import Counter
@@ -9,8 +9,9 @@ from functools import partial
 import gzip
 from importlib import import_module
 import json
-from math import ceil
+from math import ceil, isfinite
 from pathlib import Path
+from statistics import mean, median
 import subprocess
 import sys
 from time import perf_counter
@@ -50,7 +51,7 @@ def latency(times):
     times = sorted(times)
     n = len(times)
     over = sum(t > .5 for t in times)
-    return dict(submissions=n, p95_s=times[ceil(.95*n)-1] if n else None,
+    return dict(submissions=n, p50_s=median(times) if n else None, p95_s=times[ceil(.95*n)-1] if n else None,
                 p99_s=times[ceil(.99*n)-1] if n else None,
                 max_s=times[-1] if n else None,
                 within_500ms_fraction=(n - over) / n if n else None,
@@ -101,6 +102,9 @@ def training_noise(job):
         return None
     # Each environment has a private stream, independent of branch completion order.
     rng = default_rng([job["training_seed"], job["round"], job["seed"]])
+    if job.get("search", {}).get("root_mode", "puct") != "puct":
+        scale = job["root_noise"]["gumbel_scale"]
+        return lambda root: {i: float(rng.gumbel(scale=scale)) for i in root.edges}
     return partial(RootNoise(**job["root_noise"]).mix, rng=rng)
 
 
@@ -352,10 +356,69 @@ def development_config(spec):
                 traffic_index=str(path), input_hash=sha256(path)), index
 
 
+def comparison_arms(settings, comparison):
+    baseline = asdict(settings)
+    score = dict(baseline, root_mode="score")
+    halving = dict(score, root_mode="halving")
+    deep = dict(halving, verify_fraction=comparison["verify_fraction"])
+    shrunk = dict(deep, q_shrinkage=comparison["q_shrinkage"])
+    if not deep["verify_fraction"] or not shrunk["q_shrinkage"]:
+        raise ValueError("D and E need positive verification and shrinkage settings")
+    return {k: asdict(SearchConfig(**arm)) for k, arm in
+            zip("ABCDE", (baseline, score, halving, deep, shrunk))}
+
+
+def comparison_episode(path):
+    result = json.loads((path / "summary.json").read_text())
+    metrics = result["metrics"]
+    window = []
+    if result["disposition"] == "DeadEnd":
+        with (path / "decisions.jsonl").open() as stream:
+            for row in map(json.loads, stream):
+                lead = result["duration_s"] - row["elapsed_s"]
+                if row["applied"] and 3 <= lead <= 5:
+                    valid = {i: e for i, e in row["root_stats"].items() if e["n"] and not e["rejected"]}
+                    selected = valid[str(row["action"])]
+                    window.append(dict(lead_s=lead, action=row["action"],
+                                       max_depth=max(map(int, row["depths"]), default=0),
+                                       selected_depth=max(map(int, row["selected_depths"]), default=0),
+                                       q_rank=1 + sum(e["q"] > selected["q"] for e in valid.values())))
+    return dict(seed=result["seed"], status=result["disposition"], duration_s=result["duration_s"],
+                collision=bool(metrics["collision_frames"]), before_dead_end=window,
+                **{k: metrics[k] for k in ("requested", "submitted", "physical_completed")})
+
+
+def compare(job, spec, output, index):
+    """All arms run on the first stratum before any arm enters the second."""
+    seeds, split = spec["seeds"], spec["first_count"]
+    records = {arm: {} for arm in spec["arms"]}
+    for group, batch in enumerate((seeds[:split], seeds[split:]), 1):
+        for arm, search in spec["arms"].items():
+            base = dict(job, stage="evaluate", search=search)
+            paths = collect(base, output / f"group-{group}" / arm, batch, index, 1)
+            for path in paths:
+                row = comparison_episode(path)
+                records[arm][row["seed"]] = row
+        report = {}
+        for arm, rows in records.items():
+            reference = records["A"]
+            arrived = {s for s in rows if rows[s]["status"] == "Arrived"}
+            baseline = {s for s in reference if reference[s]["status"] == "Arrived"}
+            both = sorted(arrived & baseline)
+            report[arm] = dict(episodes=list(rows.values()), arrivals=len(arrived),
+                               recovered=sorted(arrived - baseline), regressed=sorted(baseline - arrived),
+                               paired_seeds=both, paired_delta_s=mean(
+                                   rows[s]["duration_s"] - reference[s]["duration_s"] for s in both
+                               ) if both else None,
+                               **{k: sum(row[k] for row in rows.values()) for k in
+                                  ("requested", "submitted", "physical_completed", "collision")})
+        atomic_json(output / f"through-group-{group}.json", report)
+
+
 def run(spec, output):
     stage = spec["stage"]
-    if stage not in ("expert", "iterate", "evaluate"):
-        raise ValueError("Unknown V4-A stage")
+    if stage not in ("expert", "iterate", "evaluate", "compare"):
+        raise ValueError("Unknown V4 stage")
     contract = contract_for(spec["contract"])
     index_file = Path(spec["traffic_index"])
     index = json.loads(index_file.read_text())
@@ -371,9 +434,15 @@ def run(spec, output):
         raise ValueError("Invalid episode deadline")
     job = dict(stage=stage, traffic=spec["traffic"], binary=spec["binary"],
                contract=spec["contract"], wall_seconds=spec.get("wall_seconds"))
-    fit_config = FitConfig(**spec["fit"]) if stage != "evaluate" else None
+    fit_config = FitConfig(**spec["fit"]) if stage in ("expert", "iterate") else None
     if stage == "iterate":
-        noise = RootNoise(**spec.get("root_noise", {}))
+        if spec["search"].get("root_mode", "puct") == "puct":
+            noise = asdict(RootNoise(**spec.get("root_noise", {})))
+        else:
+            noise = spec.get("root_noise", {"gumbel_scale": 1.})
+            if (set(noise) != {"gumbel_scale"} or not isfinite(noise["gumbel_scale"])
+                    or noise["gumbel_scale"] < 0):
+                raise ValueError("Score-based iteration requires nonnegative Gumbel scale only")
         if "replay_volume" in spec:
             if "replay_rounds" in spec or fit_config.epochs != 1:
                 raise ValueError("replay_volume requires fit.epochs=1 and no replay_rounds")
@@ -384,7 +453,7 @@ def run(spec, output):
         if type(fit_config.seed) is not int or fit_config.seed < 0 or min(seeds) < 0:
             raise ValueError("Training and traffic seeds must be nonnegative integers")
         schedule = training_schedule(seeds, spec["rounds"], spec.get("episodes_per_round"), fit_config.seed)
-        spec = dict(spec, root_noise=asdict(noise), seed_schedule=schedule)
+        spec = dict(spec, root_noise=noise, seed_schedule=schedule)
         probes = None
         if "probes" in spec:
             probes = FixedProbes(spec["probes"], contract)
@@ -402,9 +471,15 @@ def run(spec, output):
         job["expert"] = spec["expert"]
     else:
         settings = SearchConfig(**spec["search"])
-        spec = dict(spec, search=asdict(settings))
         checkpoint = Path(spec["checkpoint"])
-        job.update(checkpoint=str(checkpoint), parent_hash=sha256(checkpoint), search=asdict(settings))
+        spec = dict(spec, search=asdict(settings), checkpoint_hash=sha256(checkpoint))
+        job.update(checkpoint=str(checkpoint), parent_hash=spec["checkpoint_hash"], search=asdict(settings))
+        if stage == "compare":
+            if (type(spec["first_count"]) is not int or not 0 < spec["first_count"] < len(seeds)
+                    or spec["environments"] != 1 or settings.root_mode != "puct"
+                    or settings.policy_target != "visits"):
+                raise ValueError("Comparison needs a PUCT baseline, one environment and two seed groups")
+            spec = dict(spec, arms=comparison_arms(settings, spec["comparison"]))
         if stage == "evaluate":
             if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
                 raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
@@ -415,7 +490,9 @@ def run(spec, output):
     atomic_json(output / "manifest.json", dict(spec=spec, version=contract.version,
                 obs_dim=contract.obs_dim, input_hash=sha256(index_file), source_commit=git.stdout.strip() or None,
                 source_hashes=evaluation_fingerprint(), actions=ACTION_ORDER))
-    if stage == "expert":
+    if stage == "compare":
+        compare(job, spec, output, index)
+    elif stage == "expert":
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
         fit(paths, output / "initial", contract, fit_config)
     elif stage == "iterate":
@@ -440,7 +517,7 @@ def run(spec, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     choices = parser.add_mutually_exclusive_group(required=True)
-    choices.add_argument("--config", type=Path, help="V4-A JSON specification")
+    choices.add_argument("--config", type=Path, help="V4 JSON specification")
     choices.add_argument("--episode", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="New directory for run artifacts")
     parser.add_argument("--replay-backend", choices=["fork"], help=argparse.SUPPRESS)

@@ -199,12 +199,15 @@ def plan(state, previous, config, branches, deadline=None, root_noise=None):
     else:
         branches.model.send((-1, state.obs, state.legal))
         ready([branches.model], deadline)
-        (key, priors, _), = branches.model.recv()
+        (key, priors, estimates), = branches.model.recv()
         if key != -1:
             raise RuntimeError("Unexpected inference reply at root")
         root = Node.expand(state.fingerprint, state.legal, priors)
-    mixed = root_noise(root) if root_noise is not None else None
-    row = run_search(Search(root, config, root_priors=mixed), branches, deadline)
+        root.value = Value(*estimates)
+    draw = root_noise(root) if root_noise is not None else None
+    search = (Search(root, config, root_priors=draw) if config.root_mode == "puct"
+              else Search(root, config, gumbel=draw or {}))
+    row = run_search(search, branches, deadline)
     row.update(reused=reused, forks=branches.started, reaped=branches.reaped,
                peak_inflight=branches.peak_inflight)
     index = row["action"]
