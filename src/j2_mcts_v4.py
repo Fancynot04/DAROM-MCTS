@@ -146,13 +146,12 @@ def choose_branch(rows, rng):
                         and row["legal"][i] and row["visits"][i] > 0
                         and not row["root_stats"][str(i)]["rejected"]]
         if alternatives:
-            options.append((step, alternatives))
+            options.append((step, row["elapsed_s"], row["fingerprint"], a, alternatives))
     if not options:
         return None
-    step, alternatives = options[int(rng.integers(len(options)))]
-    row = rows[step]
-    return dict(step=step, elapsed_s=row["elapsed_s"], fingerprint=row["fingerprint"],
-                original=row["action"], alternative=int(rng.choice(alternatives)),
+    step, elapsed, fingerprint, original, alternatives = options[int(rng.integers(len(options)))]
+    return dict(step=step, elapsed_s=elapsed, fingerprint=fingerprint,
+                original=original, alternative=int(rng.choice(alternatives)),
                 eligible_roots=len(options))
 
 

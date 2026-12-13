@@ -1015,7 +1015,7 @@ def test_branch_restores_exact_root_and_excludes_intervention(tmp_path, monkeypa
     root = dict(applied=True, action=0, fingerprint="match", legal=legal, elapsed_s=.5, obs=[1.],
                 visits=[3, 1, 0, 0, 4]+[0]*10, root_stats={"1": {"rejected": False}})
     rows = [dict(root, visits=[0]*15, advanced=5), root]
-    branch = entry.choose_branch(rows, entry.default_rng(9))
+    branch = entry.choose_branch(iter(rows), entry.default_rng(9))
     assert branch["step"] == 1 and branch["alternative"] == 1
     root["root_stats"]["1"]["rejected"] = True
     assert entry.choose_branch(rows, entry.default_rng(9)) is None
