@@ -1,3 +1,4 @@
+from dataclasses import replace
 from math import exp
 
 import pytest
@@ -16,11 +17,113 @@ def node(size=1, fingerprint="root"):
                        [1 / size if i < size else 0 for i in range(15)])
 
 
-def test_return_keeps_failure_undiscounted():
-    assert Value(1., 0.).earlier(80).success == pytest.approx(.726149)
-    for c in (0, 1):
-        assert Value(0., 1.).earlier(80).score(c) == -c
-        assert Value(.5, .2).earlier(.3).score(c) == pytest.approx(.5 * exp(-.3/250) - c * .2)
+def test_search_parameters_and_discount_defaults():
+    cfg = tree(c=.2).config
+    assert (cfg.speed_time_scale, cfg.fail_decay_scale, cfg.reuse_visit_decay) == (100., 20., .3)
+    for c in (0, 0., .2, 1, 2.5):
+        assert tree(c=c).config.c == c
+        assert Value(.5, .2).earlier(80).score(c) == pytest.approx(.5 * exp(-.8) - c * .2 * exp(-4))
+    assert replace(cfg, reuse_visit_decay=1).reuse_visit_decay == 1
+    for field in ("c", "speed_time_scale", "fail_decay_scale", "reuse_visit_decay"):
+        invalid = [-1, float("inf"), float("nan"), True, "0.2", None]
+        if field != "c":
+            invalid.append(0)
+        if field == "reuse_visit_decay":
+            invalid.append(1.01)
+        for value in invalid:
+            with pytest.raises(ValueError, match=field):
+                replace(cfg, **{field: value})
+
+
+@pytest.mark.parametrize("tau", [250., 150., 100., 60.])
+def test_success_tau_matches_training_and_two_edge_backup(tau, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from src.j2_mcts_v4_train import examples
+
+    cfg = replace(tree().config, speed_time_scale=tau)
+    s = Search(node(), cfg)
+    s.reserve(1)
+    s.complete(1, [5], child=node(), value=Value(.8, .3))
+    first = s.root.edges[0].w
+    assert first == pytest.approx(.8 * exp(-.5/tau) - .3 * exp(-.5/20))
+    s.reserve(2)
+    s.complete(2, [5, 2], outcome=Outcome("Arrived", True, False))
+    summary = dict(version="fixture", stage="collect", duration_s=.7, parent_hash="h", c=1,
+                   outcome=dict(reason="Arrived", arrived=True, hard=False))
+    row = dict(applied=True, elapsed_s=0., obs=[1.], action=0, legal=[True]*15, pi=[1.]+[0.]*14)
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    (tmp_path / "decisions.jsonl").write_text(json.dumps(row))
+    contract = SimpleNamespace(version="fixture", obs_dim=1)
+    sample, = examples(tmp_path, contract, "collect", "h", 1, speed_time_scale=tau)
+    assert sample[3] == pytest.approx((exp(-.7/tau), 0.))
+    assert sample[4] == 1.
+    assert s.root.edges[0].w - first == pytest.approx(sample[3][0])
+
+
+def test_scales_reject_incompatible_search_and_replay(tmp_path):
+    from src.agents.j2_mcts_v4 import PolicyValue, load_model
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    path = tmp_path / "legacy.pt"
+    torch.save(dict(version="v", obs_dim=1, model=PolicyValue(1).state_dict()), path)
+    load_model(path, "v", 1, expected_tau_s=250)
+    with pytest.raises(ValueError, match="success_tau_s"):
+        load_model(path, "v", 1, expected_tau_s=60)
+    with pytest.warns(UserWarning, match="undiscounted"):
+        load_model(path, "v", 1, expected_tau_s=250, expected_fail_decay_scale=20)
+    torch.save(dict(version="v", obs_dim=1, model=PolicyValue(1).state_dict(),
+                    speed_time_scale=100, fail_decay_scale=20), path)
+    with pytest.raises(ValueError, match="fail_decay_scale"):
+        load_model(path, "v", 1, expected_tau_s=100, expected_fail_decay_scale=15)
+    pool = ReplayWindow(2)
+    pool.append([torch.zeros(1)], "v", .2, "h")
+    with pytest.raises(ValueError, match="objective"):
+        pool.append([torch.zeros(1)], "v", .2, "h", speed_time_scale=60)
+    with pytest.raises(ValueError, match="objective"):
+        pool.append([torch.zeros(1)], "v", .2, "h", fail_decay_scale=12)
+
+
+@pytest.mark.parametrize("reason", ["Collision", "Emergency Braking", "Missed Exit", "Stalled", "Timeout"])
+@pytest.mark.parametrize("stage", ["expert", "collect"])
+def test_failure_weights_follow_remaining_time(tmp_path, stage, reason):
+    import json
+    from types import SimpleNamespace
+    from src.j2_mcts_v4_train import examples
+
+    contract = SimpleNamespace(version="fixture", obs_dim=1)
+    parent, c = (None, None) if stage == "expert" else ("parent", .2)
+    summary = dict(version=contract.version, stage=stage, duration_s=80., parent_hash=parent, c=c,
+                   outcome=dict(reason=reason, arrived=False, hard=reason not in ("Stalled", "Timeout")))
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    row = dict(applied=True, obs=[1.], action=0, legal=[True]*15, pi=[1.]+[0.]*14, verified=True)
+    times = (0., 60., 79.5)
+    (tmp_path / "decisions.jsonl").write_text(
+        "".join(json.dumps(dict(row, elapsed_s=t)) + "\n" for t in times))
+    for kwargs in ({}, {"fail_decay_scale": 12.}):
+        samples = list(examples(tmp_path, contract, stage, parent, c, **kwargs))
+        assert len(samples) == len(times)
+        for t, (_, _, pi, target, weight) in zip(times, samples):
+            decay = exp(-(80 - t) / kwargs.get("fail_decay_scale", 20.))
+            assert target == pytest.approx((0., decay))
+            assert weight == pytest.approx(decay)
+            assert pi == row["pi"]
+
+
+def test_two_edge_backup_discounts_both_values_by_actual_elapsed_time():
+    cfg = replace(tree(c=.2).config, speed_time_scale=75., fail_decay_scale=12.)
+    search = Search(node(), cfg)
+    search.reserve(0)
+    search.complete(0, [5], child=node(), value=Value(.9, .4))
+    edge = search.root.edges[0]
+    assert edge.q == pytest.approx(.9 * exp(-.5/75) - .2 * .4 * exp(-.5/12))
+    search.reserve(1)
+    search.complete(1, [5, 2], outcome=Outcome("Stalled", False, False))
+    child = edge.child.edges[0]
+    assert child.q == pytest.approx(-.2 * exp(-.2/12))
+    assert edge.sum_s == pytest.approx(.9 * exp(-.5/75))
+    assert edge.sum_f == pytest.approx(.4 * exp(-.5/12) + exp(-.7/12))
+    assert edge.q == pytest.approx((edge.sum_s - .2 * edge.sum_f)/2)
 
 
 def test_first_failure_filter_and_no_fallback():
@@ -44,7 +147,7 @@ def test_deeper_failure_with_unvisited_sibling_keeps_ancestor():
     s.complete(2, [5, 2], outcome=Outcome("collision", False, True))
     assert s.decision()["action"] == 0
     assert child.edges[0].terminal.hard
-    assert s.root.edges[0].w == pytest.approx(.8 * exp(-.5/250) - .1 - 1)
+    assert s.root.edges[0].w == pytest.approx(.8 * exp(-.5/100) - .1 * exp(-.5/20) - exp(-.7/20))
     assert s.spent == 12
 
 
@@ -76,7 +179,7 @@ def test_reserve_release_budget_and_timeout():
     assert s.reserve(1) and not s.reserve(2)
     s.complete(1, [3], outcome=Outcome("arrived", True, False))
     assert not s.reserve(3)
-    assert s.root.edges[0].q == pytest.approx(exp(-.3/250))
+    assert s.root.edges[0].q == pytest.approx(exp(-.3/100))
 
 
 def test_no_duplicate_outstanding_leaf_and_tie_break():
@@ -137,6 +240,59 @@ def test_reused_root_prioritizes_first_dispatch_without_waiting(searches, steps)
     assert s.spent == 5 * s.completed and not s.reserved
 
 
+def test_reuse_discounts_only_inherited_visits_before_search(monkeypatch):
+    from types import SimpleNamespace
+    from src import j2_mcts_v4_runtime as runtime
+
+    root = node(4)
+    a, b, c, empty = root.edges.values()
+    a.child = node(2)
+    left, right = a.child.edges.values()
+    left.child = node(2)
+    x, y = left.child.edges.values()
+    c.terminal = Outcome("Collision", False, True)
+    for edge, n, success, failure in [(a, 30, .6, .4), (b, 2, .9, .1), (c, 5, 0., 1.),
+                                     (left, 3, .7, .3), (right, 10, .8, .2), (x, 1, .5, .4), (y, 1, .4, .5)]:
+        edge.n, edge.sum_s, edge.sum_f, edge.w = n, n*success, n*failure, n*(success - .2*failure)
+    edges = [a, b, c, left, right, x, y]
+    means = [(e.sum_s/e.n, e.sum_f/e.n, e.q) for e in edges]
+
+    def run(search, *_):
+        assert search.root is root and search.completed == search.spent == 0
+        # Two child actions with N=1 force the incoming edge to retain at least 2.
+        assert [e.n for e in edges] == [9, 1, 2, 2, 3, 1, 1]
+        for e, expected in zip(edges, means):
+            assert (e.sum_s/e.n, e.sum_f/e.n, e.q) == pytest.approx(expected)
+        assert empty.n == 0 and search.reserve(0).actions == (3,)
+        search.complete(0, [5], child=node(), value=Value(1., 0.))
+        return search.decision()
+
+    monkeypatch.setattr(runtime, "run_search", run)
+    state = runtime.State("root", (), (True,)*4 + (False,)*11)
+    branches = SimpleNamespace(started=0, reaped=0, peak_inflight=0)
+    row, child = runtime.plan(state, root, tree(c=.2).config, branches)
+    assert row["reused"] and child is a.child and row["completed"] == 1
+    assert row["visits"][:4] == [9, 1, 0, 1] and row["action"] == 0
+    assert row["pi"][:4] == pytest.approx([9/11, 1/11, 0., 1/11])
+
+
+@pytest.mark.parametrize("fingerprint,size", [("different", 2), ("root", 1)])
+def test_mismatched_subtree_is_not_discounted_or_reused(monkeypatch, fingerprint, size):
+    from types import SimpleNamespace
+    from src import j2_mcts_v4_runtime as runtime
+
+    root = node(2)
+    root.edges[0].n, root.edges[0].w = 20, 12.
+    state = runtime.State(fingerprint, (), tuple(i < size for i in range(15)))
+    model = SimpleNamespace(send=lambda _: None, recv=lambda: [(-1, [1.] + [0.]*14, None)])
+    branches = SimpleNamespace(model=model, started=0, reaped=0, peak_inflight=0)
+    monkeypatch.setattr(runtime, "ready", lambda *_: None)
+    monkeypatch.setattr(runtime, "run_search", lambda search, *_: search.decision())
+    row, child = runtime.plan(state, root, tree().config, branches)
+    assert not row["reused"] and child is None and not any(row["visits"])
+    assert (root.edges[0].n, root.edges[0].w) == (20, 12.)
+
+
 def test_invalid_prior():
     with pytest.raises(ValueError):
         Node.expand("root", [True] + [False]*14, [.5, .5] + [0.]*13)
@@ -194,7 +350,8 @@ def test_reused_root_noise_changes_selection_but_not_network_priors_or_descendan
         return search.decision()
 
     monkeypatch.setattr(runtime, "run_search", run)
-    row, child = runtime.plan(state, root, tree().config, branches, root_noise=noise)
+    cfg = replace(tree().config, reuse_visit_decay=1.)
+    row, child = runtime.plan(state, root, cfg, branches, root_noise=noise)
     assert draws == [root] and row["reused"] and child is root.edges[1].child
     assert row["root_stats"][1]["search_prior"] == 1.
     assert row["root_stats"][1]["prior"] == root.edges[1].prior == .5
@@ -223,7 +380,7 @@ def test_partial_labeled_expert_and_joint_round(tmp_path):
     decisions.write_text("".join(json.dumps(r)+"\n" for r in rows))
     data = list(examples(folder, contract, "expert", None, None))
     assert data[0][2][1] == 1 and not any(data[1][2])
-    assert data[0][-1] == pytest.approx((exp(-80/250), 0))
+    assert data[0][3] == pytest.approx((exp(-80/100), 0)) and data[0][4] == 1.
     config = FitConfig("SGD", .001, 1, 2, (1., 1., 1.), 42)
     initial = fit([folder], tmp_path / "warm", contract, config)
     with inference(initial, tree().config, contract) as conn:
@@ -246,6 +403,29 @@ def test_partial_labeled_expert_and_joint_round(tmp_path):
     assert all(torch.equal(original[k], v) for k, v in torch.load(single, weights_only=True)["model"].items())
     with pytest.raises(ValueError, match="Mixed model"):
         list(examples(folder, contract, "collect", sha256(initial), 0))
+
+
+def test_s_weighted_mean_keeps_policy_and_f_unchanged():
+    from src.agents.j2_mcts_v4 import PolicyValue
+
+    model = PolicyValue(1)
+    with torch.no_grad():
+        model.value.weight.zero_()
+        model.value.bias.zero_()
+    obs, legal = torch.ones(2, 1), torch.ones(2, 15, dtype=torch.bool)
+    pi = torch.eye(2, 15)
+    targets = torch.tensor([[.6, 0.], [0., exp(-2)]])
+    policy, _, failure = model.losses(obs, legal, pi, targets)
+    p, s, f = model.losses(obs, legal, pi, targets, torch.tensor([1., exp(-2)]))
+    assert torch.equal(policy, p) and torch.equal(failure, f)
+    assert s.item() == pytest.approx((.1**2 + exp(-2)*.5**2) / (1 + exp(-2)))
+    assert f.item() == pytest.approx((.5**2 + (.5-exp(-2))**2)/2)
+    for weights in [torch.zeros(2), torch.full((2,), 1.e-40)]:
+        model.zero_grad()
+        _, s, _ = model.losses(obs, legal, pi, targets, weights)
+        assert s.item() == pytest.approx(.13 if weights.sum() else 0.)
+        s.backward()
+        assert torch.isfinite(model.value.weight.grad).all()
 
 
 def test_value_only_gradient_with_mask():
@@ -292,7 +472,8 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path):
 
     contract = SimpleNamespace(version="fake", obs_dim=2)
     path = tmp_path / "initial.pt"
-    torch.save(dict(model=PolicyValue(2).state_dict(), version="fake", obs_dim=2), path)
+    torch.save(dict(model=PolicyValue(2).state_dict(), version="fake", obs_dim=2,
+                    speed_time_scale=100, fail_decay_scale=20), path)
     config = tree(steps=120, searches=32).config
     with inference(path, config, contract) as conn:
         branches = FakeBranches(conn)
@@ -356,7 +537,7 @@ def test_contract_controls_observation_dimension_and_outcome(monkeypatch):
         runtime.capture(9, contract)
 
 
-@pytest.mark.parametrize("c", [1, 0])
+@pytest.mark.parametrize("c", [1, 0, .2])
 def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, c):
     import json
     from types import SimpleNamespace
@@ -369,7 +550,7 @@ def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, 
         job = json.loads(folder.with_suffix(".json").read_text())
         limit = job["search"]["searches"]
         assert folder.parent.name == f"search-{limit}" and entry.training_noise(job) is None
-        assert job["search"] == dict(spec["search"], searches=limit)
+        assert job["search"] == dict(expected, searches=limit)
         calls.append((limit, job["seed"], job["parent_hash"]))
         folder.mkdir()
         summary = dict(seed=job["seed"], outcome={"arrived": True}, disposition="Arrived",
@@ -388,14 +569,19 @@ def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, 
     fixture.write_text(json.dumps({"tier": "Medium", "files": {"10": {}, "20": {}}}))
     checkpoint = tmp_path / "checkpoint"
     checkpoint.write_bytes(b"frozen")
+    expected = entry.asdict(tree(c=c).config)
+    defaults = {"speed_time_scale", "fail_decay_scale", "reuse_visit_decay"}
+    if c == .2:
+        defaults.add("c")
     spec = dict(stage="evaluate", contract="fixture", seeds=[10, 20], traffic_index=str(fixture),
                 traffic="archive", binary="binary", environments=1, checkpoint=str(checkpoint),
-                search=entry.asdict(tree(c=c).config))
+                search={k: v for k, v in expected.items() if k not in defaults})
     entry.run(spec, tmp_path / "run")
     limits = [128, 64, 32]
     assert calls == [(limit, seed, entry.sha256(checkpoint)) for limit in limits for seed in (10, 20)]
     assert spec["search"]["searches"] == 128
-    assert json.loads((tmp_path / "run/manifest.json").read_text())["spec"]["evaluation_searches"] == limits
+    recorded = json.loads((tmp_path / "run/manifest.json").read_text())["spec"]
+    assert recorded["evaluation_searches"] == limits and recorded["search"] == expected
     for limit in limits:
         report = json.loads((tmp_path / f"run/search-{limit}/results.json").read_text())
         assert report["search"]["searches"] == limit and report["search"]["c"] == c
@@ -408,6 +594,30 @@ def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, 
         entry.run(dict(spec, root_noise=dict(epsilon=.15, alpha=.3)), tmp_path / "bad")
     with pytest.raises(ValueError, match="128"):
         entry.run(dict(spec, search=dict(spec["search"], searches=64)), tmp_path / "sweep")
+
+
+@pytest.mark.parametrize("search,speed,fail", [({}, 100, 20), ({"success_tau_s": 60}, 60, 20),
+                                               ({"speed_time_scale": 90, "fail_decay_scale": 14}, 90, 14)])
+def test_expert_records_effective_scales_without_search_budget(tmp_path, monkeypatch, search, speed, fail):
+    import json
+    from types import SimpleNamespace
+    from src import j2_mcts_v4 as entry
+
+    index = tmp_path / "traffic.json"
+    index.write_text(json.dumps({"tier": "Medium", "files": {"1": {}}}))
+    spec = dict(stage="expert", expert="teacher", contract="fixture", seeds=[1], traffic_index=str(index),
+                traffic="archive", binary="binary", environments=1,
+                fit=dict(optimizer="Adam", lr=.001, epochs=1, batch_size=2, weights=[1., 1., 1.], seed=42))
+    if search:
+        spec["search"] = search
+    monkeypatch.setattr(entry, "contract_for", lambda _: SimpleNamespace(version="v", obs_dim=1))
+    monkeypatch.setattr(entry, "collect", lambda *args: [])
+    scales = {}
+    monkeypatch.setattr(entry, "fit", lambda *args, **kwargs: scales.update(kwargs))
+    entry.run(spec, tmp_path / "run")
+    manifest = json.loads((tmp_path / "run/manifest.json").read_text())
+    assert scales == dict(speed_time_scale=speed, fail_decay_scale=fail)
+    assert manifest["spec"]["search"] == dict(scales, c=.2, reuse_visit_decay=.3)
 
 
 def test_latency_distinguishes_tail_from_deadline_misses():
@@ -446,6 +656,8 @@ def test_iteration_saves_effective_noise_and_uses_separate_rounds(tmp_path, monk
     manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
     assert manifest["spec"]["root_noise"] == dict(alpha=.3, epsilon=.15)
     assert manifest["spec"]["replay_rounds"] == 10
+    assert manifest["spec"]["replay_round_decay"] == 1.0
+    assert manifest["spec"]["policy_window_rounds"] == 10
     assert len(draws) == 2 and draws[0] != draws[1]
 
 
@@ -456,7 +668,37 @@ def test_invalid_replay_window(invalid):
         ReplayWindow(invalid)
 
 
-def test_iteration_replay_keeps_joint_targets_and_fixed_training_budget(tmp_path, monkeypatch):
+def test_replay_options_validate_before_collection(tmp_path):
+    import json
+    from src import j2_mcts_v4 as entry
+
+    index = tmp_path / "traffic.json"
+    index.write_text(json.dumps({"tier": "Medium", "files": {"1": {}}}))
+    spec = dict(stage="iterate", contract="src.j2_mcts_v4_contract", seeds=[1], traffic_index=str(index),
+                traffic="archive", binary="binary", environments=1, replay_volume=10,
+                fit=dict(optimizer="Adam", lr=.001, epochs=1, batch_size=2, weights=[1., 1., 1.], seed=42))
+    for key, invalid in (
+        ("replay_round_decay", [None, 0, -1., 1.01, float("inf"), float("nan"), "0.9", True]),
+        ("policy_window_rounds", [0, -1, 1.0, 1.5, "1", True]),
+    ):
+        for value in invalid:
+            with pytest.raises(ValueError, match=key):
+                entry.run(dict(spec, **{key: value}), tmp_path / "bad")
+    with pytest.raises(ValueError, match="replay_rounds"):
+        entry.run(dict(spec, replay_rounds=3), tmp_path / "bad")
+    spec.pop("replay_volume")
+    for options in ({}, {"replay_rounds": 3}):
+        with pytest.raises(ValueError, match="replay_volume"):
+            entry.run(dict(spec, replay_round_decay=.9, **options), tmp_path / "bad")
+    for stage in ("expert", "evaluate"):
+        for option in (dict(replay_round_decay=1.), dict(policy_window_rounds=None)):
+            with pytest.raises(ValueError, match="iterate"):
+                entry.run(dict(spec, stage=stage, **option), tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize("window", [None, 1])
+def test_iteration_replay_keeps_joint_targets_and_fixed_training_budget(tmp_path, monkeypatch, window):
     import json
     from types import SimpleNamespace
     from src.agents.j2_mcts_v4 import PolicyValue
@@ -466,14 +708,17 @@ def test_iteration_replay_keeps_joint_targets_and_fixed_training_budget(tmp_path
     contract = SimpleNamespace(version="fixture", obs_dim=1)
     config = FitConfig("SGD", .001, 2, 3, (1., 1., 1.), 42)
     checkpoint = tmp_path / "initial.pt"
-    torch.save(dict(version="fixture", obs_dim=1, model=PolicyValue(1).state_dict()), checkpoint)
-    replay = ReplayWindow(2)
+    torch.save(dict(version="fixture", obs_dim=1, model=PolicyValue(1).state_dict(),
+                    speed_time_scale=100, fail_decay_scale=20), checkpoint)
+    replay = ReplayWindow(2, replay_round_decay=1., policy_window_rounds=window)
     original = PolicyValue.losses
     seen = []
 
-    def observe(self, obs, legal, pi, targets):
+    def observe(self, obs, legal, pi, targets, s_weights):
+        expected = torch.where(obs[:, 0] < 20, targets[:, 1], 1.)
+        torch.testing.assert_close(s_weights, expected)
         seen.extend(zip(obs[:, 0].tolist(), pi.tolist(), targets.tolist()))
-        return original(self, obs, legal, pi, targets)
+        return original(self, obs, legal, pi, targets, s_weights)
 
     monkeypatch.setattr(PolicyValue, "losses", observe)
     for step in range(1, 4):
@@ -496,6 +741,8 @@ def test_iteration_replay_keeps_joint_targets_and_fixed_training_budget(tmp_path
                          parent=checkpoint, c=1, replay=replay)
         report = json.loads(checkpoint.with_name("training.json").read_text())
         stats = report["replay"]
+        assert (report["samples"], report["policy_samples"]) == (8, 7 if dead else 8)
+        assert stats["policy_window_rounds"] == window and stats["replay_round_decay"] == 1.
         assert stats["pool_samples"] == min(step, 2) * 8
         assert [s["round"] for s in stats["sources"]] == list(range(max(1, step-1), step+1))
         assert stats["sources"][-1]["parent_hash"] == summary["parent_hash"]
@@ -505,18 +752,123 @@ def test_iteration_replay_keeps_joint_targets_and_fixed_training_budget(tmp_path
             assert len({x for x, _, _ in rows}) == counts["samples"] == 8
             assert counts["historical_samples"] == sum(x < step*10 for x, _, _ in rows)
             assert counts["failure_samples"] == sum(x < 20 for x, _, _ in rows)
-            assert counts["policy_samples"] == sum(x != 17 for x, _, _ in rows)
+            assert counts["policy_samples"] == sum(x != 17 and (window is None or x >= step*10)
+                                                   for x, _, _ in rows)
         assert {int(x)//10 for x, _, _ in seen} == {step, max(1, step-1)}
         for x, pi, target in seen:
-            assert sum(pi) == (x != 17)
-            if x != 17:
+            valid = x != 17 and (window is None or x >= step*10)
+            assert sum(pi) == valid
+            if valid:
                 assert pi[int(x)//10] == 1
             if x < 20:
-                assert target == [0., 1.]
+                assert target == pytest.approx([0., exp(-(3.5 - x%10/2)/20)])
             else:
-                assert target == pytest.approx([exp(-(4 - x%10/2)/250), 0.])
+                assert target == pytest.approx([exp(-(4 - x%10/2)/100), 0.])
     with pytest.raises(ValueError, match="Mixed"):
         replay.append([], contract.version, 0, "wrong-group")
+
+
+def test_decay_one_preserves_original_draw_and_generator_state():
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    replay = ReplayWindow(volume=3, replay_round_decay=1.)
+    old = 0
+    for step, n in enumerate((3, 7, 2, 5), 1):
+        replay.append([torch.arange(n)], "v", .2, str(step))
+        actual = torch.Generator().manual_seed(42 + step)
+        reference = torch.Generator().manual_seed(42 + step)
+        prior = torch.randperm(old, generator=reference)[:2*n]
+        expected = torch.cat((prior, torch.arange(old, old+n)))
+        expected = expected[torch.randperm(len(expected), generator=reference)]
+        assert torch.equal(replay.draw(actual), expected)
+        assert torch.equal(actual.get_state(), reference.get_state())
+        old += n
+
+
+def test_decayed_history_caps_early_draws_and_favors_recent_samples():
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    def draw(seed):
+        pool = ReplayWindow(volume=10, replay_round_decay=.5)
+        for step in range(5):
+            pool.append([torch.arange(512)], "v", 1, str(step))
+        ids = pool.draw(torch.Generator().manual_seed(seed)).tolist()
+        # Even though the budget covers all 2048 old rows, their weight sums to 480.
+        assert len(ids) == len(set(ids)) == 512 + 480
+        assert sorted(i for i in ids if i >= 2048) == list(range(2048, 2560))
+        counts = [s["cumulative_draws"] for s in pool.sources]
+        assert counts == [sum(i // 512 == r for i in ids) for r in range(5)]
+        assert counts[3] > 5 * counts[0]
+        return ids
+
+    assert draw(43) == draw(43) != draw(44)
+
+
+@pytest.mark.parametrize("volume,decay,expected", [(10, .01, 0), (10, .25, 2), (2, .95, 1), (1, .9, 0)])
+def test_decayed_history_rounding_and_volume_limit(volume, decay, expected):
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    pool = ReplayWindow(volume=volume, replay_round_decay=decay)
+    pool.append([torch.arange(10)], "v", 1, "first")
+    pool.append([torch.arange(1)], "v", 1, "second")
+    ids = pool.draw(torch.Generator().manual_seed(42))
+    assert len(ids) == expected + 1 and (ids == 10).sum() == 1
+
+
+@pytest.mark.parametrize("batch_size", [5, 1])
+def test_policy_window_gradients_and_value_only_updates(tmp_path, monkeypatch, batch_size):
+    import json
+    from types import SimpleNamespace
+    from src import j2_mcts_v4_train as train
+
+    contract = SimpleNamespace(version="v", obs_dim=1)
+    config = train.FitConfig("Adam", .001, 1, batch_size, (1., 1., 1.), 42)
+    replay = train.ReplayWindow(volume=10, replay_round_decay=1., policy_window_rounds=2)
+    # Three expired states, one recent state and one new state, all with the same input.
+    for n, action in [(3, 1), (1, 0)]:
+        pi = torch.zeros(n, 15)
+        pi[:, action] = 1.
+        replay.append([torch.ones(n, 1), torch.ones(n, 15, dtype=torch.bool), pi,
+                       torch.tensor([[1., 0.]]).repeat(n, 1), torch.ones(n), torch.zeros(n, dtype=torch.bool)],
+                      "v", .2, "previous")
+    parent = tmp_path / "parent"
+    parent.write_bytes(b"fixture")
+    summary = dict(stage="collect", version="v", c=.2, duration_s=.5, parent_hash=train.sha256(parent),
+                   outcome=dict(reason="Arrived", arrived=True, hard=False))
+    row = dict(applied=True, elapsed_s=0., obs=[1.], legal=[True]*15, action=0, pi=[1.] + [0.]*14)
+    (tmp_path / "summary.json").write_text(json.dumps(summary))
+    (tmp_path / "decisions.jsonl").write_text(json.dumps(row))
+    model = train.PolicyValue(1)
+    monkeypatch.setattr(train, "load_model", lambda *args, **kwargs: model)
+    original_step = torch.optim.Adam.step
+    value_only = []
+
+    def check_step(optimizer):
+        old_policy = model.policy.bias.detach().clone()
+        old_value = model.value.bias.detach().clone()
+        masked = model.policy.bias.grad is None
+        if not masked:
+            # Both valid rows select action zero. Their mean gradient equals a single row's.
+            with torch.no_grad():
+                logits, _ = model(torch.ones(1, 1), torch.ones(1, 15, dtype=torch.bool))
+                expected = logits[0].softmax(0)
+                expected[0] -= 1.
+            torch.testing.assert_close(model.policy.bias.grad, expected)
+        original_step(optimizer)
+        if masked:
+            assert model.policy.weight.grad is None
+            assert torch.equal(model.policy.bias, old_policy)
+            assert torch.isfinite(model.value.bias).all() and (model.value.bias != old_value).all()
+        value_only.append(masked)
+
+    monkeypatch.setattr(torch.optim.Adam, "step", check_step)
+    train.fit([tmp_path], tmp_path / "update", contract, config, parent=parent, c=.2, replay=replay)
+    assert sum(value_only) == (3 if batch_size == 1 else 0)
+    assert replay.history[0][2][:, 1].tolist() == [1., 1., 1.]
+    report = json.loads((tmp_path / "update/training.json").read_text())
+    assert (report["samples"], report["policy_samples"]) == (1, 1)
+    epoch, = report["replay"]["epochs"]
+    assert (epoch["samples"], epoch["policy_samples"]) == (5, 2)
 
 
 def test_full_history_volume_and_seed_rotation():
@@ -534,7 +886,7 @@ def test_full_history_volume_and_seed_rotation():
         training_schedule(seeds, 60, 13, 42)
     with pytest.raises(ValueError):
         ReplayWindow(volume=0)
-    replay = ReplayWindow(volume=10)
+    replay = ReplayWindow(volume=10, replay_round_decay=1., policy_window_rounds=None)
     total = draws = 0
     for step in range(1, 61):
         n = 3 + step % 3
@@ -548,7 +900,6 @@ def test_full_history_volume_and_seed_rotation():
 
 
 def test_deep_search_respects_budget_and_records_selected_paths():
-    from dataclasses import replace
     from src.j2_mcts_v4 import decision_metrics
 
     config = replace(tree().config, max_depth=20)
@@ -569,7 +920,36 @@ def test_deep_search_respects_budget_and_records_selected_paths():
     assert stats["mean_selected_depth"] == pytest.approx(230/21)
 
 
-def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
+def test_fr_configs_and_default_policy_window():
+    import json
+    from pathlib import Path
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    replay = ReplayWindow(volume=10)
+    for step in range(11):
+        replay.append([torch.arange(2)], "v", .2, str(step))
+    assert replay.policy_start() == 2
+    assert (replay.replay_round_decay, replay.policy_window_rounds) == (.9, 10)
+    for run in ("smoke", "train", "eval"):
+        path = Path(__file__).resolve().parents[1] / "conf" / f"j2-mcts-v4-a-dp-fr-{run}.json"
+        spec = json.loads(path.read_text())
+        search = SearchConfig(**spec["search"])
+        assert (search.c, search.reuse_visit_decay, search.speed_time_scale, search.fail_decay_scale) == (.2, .3, 100, 20)
+        if run == "eval":
+            assert spec["checkpoint"] == "outputs/train-c0.2/round-60/update/model.pt"
+            assert not {"replay_round_decay", "policy_window_rounds"} & spec.keys()
+        else:
+            assert spec["replay_volume"] == replay.volume
+            assert spec["replay_round_decay"] == replay.replay_round_decay
+            assert spec["policy_window_rounds"] == replay.policy_window_rounds
+
+
+@pytest.mark.parametrize("options,history,valid", [
+    ({}, 2, 3),
+    (dict(replay_round_decay=.75, policy_window_rounds=1), 2, 1),
+    (dict(replay_round_decay=1., policy_window_rounds=None), 3, 4),
+])
+def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch, options, history, valid):
     import json
     from pathlib import Path
     from types import SimpleNamespace
@@ -579,7 +959,8 @@ def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
     contract = SimpleNamespace(version="fixture", obs_dim=2)
     monkeypatch.setattr(entry, "contract_for", lambda name: contract)
     initial = tmp_path / "initial.pt"
-    torch.save(dict(version="fixture", obs_dim=2, model=PolicyValue(2).state_dict()), initial)
+    torch.save(dict(version="fixture", obs_dim=2, model=PolicyValue(2).state_dict(),
+                    speed_time_scale=80, fail_decay_scale=12), initial)
     index = tmp_path / "index.json"
     index.write_text(json.dumps(dict(tier="Medium", files={str(i): {} for i in [1, 2, 3, 22001]})))
     state = dict(seed=4, obs=[1., 0.], legal=[True]*15)
@@ -589,7 +970,10 @@ def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
     spec = dict(stage="iterate", contract="fixture", seeds=[1, 2], traffic_index=str(index),
                 traffic="archive", binary="binary", environments=2, checkpoint=str(initial),
                 rounds=4, episodes_per_round=1, replay_volume=10, probes=str(probes),
-                validation=dict(every=2, seeds=[3]), search=dict(vars(tree().config), max_depth=20),
+                **options,
+                validation=dict(every=2, seeds=[3]),
+                search=dict(vars(tree(c=.2).config), max_depth=20, speed_time_scale=80,
+                            fail_decay_scale=12, reuse_visit_decay=.6),
                 fit=dict(optimizer="Adam", lr=.0003, epochs=1, batch_size=2, weights=[1., 1., 1.], seed=42))
     for seed in (1, 22001, 99):
         with pytest.raises(ValueError, match="Validation"):
@@ -602,6 +986,9 @@ def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
     def launch(folder):
         job = json.loads(folder.with_suffix(".json").read_text())
         assert job["search"]["max_depth"] == 20
+        assert job["search"] == spec["search"]
+        checkpoint = torch.load(job["checkpoint"], weights_only=True)
+        assert checkpoint["speed_time_scale"] == 80 and checkpoint["fail_decay_scale"] == 12
         assert entry.sha256(job["checkpoint"]) == job["parent_hash"]
         if job["stage"] == "evaluate":
             assert job["seed"] == 3 and "root_noise" not in job
@@ -611,7 +998,7 @@ def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
             assert job["seed"] != 3 and job["stage"] == "collect"
         folder.mkdir()
         summary = dict(stage=job["stage"], seed=job["seed"], version=contract.version, duration_s=.5,
-                       parent_hash=job["parent_hash"], c=1, disposition="Arrived", metrics={"collision_frames": 0},
+                       parent_hash=job["parent_hash"], c=.2, disposition="Arrived", metrics={"collision_frames": 0},
                        outcome=dict(reason="Arrived", arrived=True, hard=False))
         (folder / "summary.json").write_text(json.dumps(summary))
         row = dict(state, elapsed_s=0., action=1, pi=[0., 1.] + [0.]*13, applied=True, submitted_wall_s=.3,
@@ -623,9 +1010,19 @@ def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
     entry.run(spec, tmp_path / "run")
     assert validations == ["round-2", "round-4"]
     update = tmp_path / "run/round-4/update"
-    stats = json.loads((update / "training.json").read_text())["replay"]
-    assert stats["pool_samples"] == 4 and stats["epochs"][0]["historical_samples"] == 3
-    assert [s["cumulative_draws"] for s in stats["sources"]] == [4, 3, 2, 1]
+    recorded = json.loads((tmp_path / "run/manifest.json").read_text())["spec"]
+    assert recorded["search"] == spec["search"]
+    training = json.loads((update / "training.json").read_text())
+    assert (training["speed_time_scale"], training["fail_decay_scale"], training["c"]) == (80, 12, .2)
+    stats = training["replay"]
+    for key, default in (("replay_round_decay", .9), ("policy_window_rounds", 10)):
+        assert recorded[key] == stats[key] == options.get(key, default)
+    assert stats["pool_samples"] == 4
+    epoch, = stats["epochs"]
+    assert epoch["historical_samples"] == history
+    assert epoch["policy_samples"] == valid
+    if history == 3:
+        assert [s["cumulative_draws"] for s in stats["sources"]] == [4, 3, 2, 1]
     report = json.loads((update / "probes.json").read_text())["current"]
     assert report["risk"][0]["f_auroc"] == .5 and len(report["lateral"]) == 1
     assert report["kl_previous_to_current"] is not None
@@ -775,7 +1172,8 @@ def test_exit_at_macro_boundary_preserves_labels_without_extra_action(monkeypatc
     result.update(stage=stage, version=contract.version, parent_hash=None, c=None)
     (tmp_path / "summary.json").write_text(json.dumps(result))
     sample, = examples(tmp_path, contract, stage, None, None)
-    assert sample[-1] == (0., 1.)
+    assert sample[3] == pytest.approx((0., exp(-.5/20)))
+    assert sample[4] == pytest.approx(exp(-.5/20))
     with pytest.raises(ValueError, match="pre-action exit"):
         entry.verify_teacher_end(iter([dict(marker, step=6)]), env, Outcome("Missed Exit", False, True), None)
 
@@ -795,7 +1193,7 @@ def test_parallel_proof_continues_to_root_only_after_last_completion(c):
     assert row["dead_end_nodes"] == row["dead_end_max_propagation_depth"] == 2
     assert row["action"] is row["pi"] is None
     assert not s.reserve(4) and not s.reserved and not s.pending
-    assert s.root.edges[0].w == -3 * c
+    assert s.root.edges[0].w == pytest.approx(-c * sum(exp(-t/20) for t in (.5, .6, .8)))
 
 
 def test_dead_subtree_removed_from_policy_and_future_search():
@@ -860,4 +1258,7 @@ def test_dead_end_value_only_final_state(tmp_path, monkeypatch, prefix):
     (tmp_path / "summary.json").write_text(json.dumps(result))
     samples = list(examples(tmp_path, contract, "collect", "p", 1))
     assert [sum(x[2]) for x in samples] == [1.] * prefix + [0.]
-    assert all(x[3] == (0., 1.) for x in samples)
+    assert samples[-1][3:] == ((0., 1.), 1.)
+    if prefix:
+        assert samples[0][3] == pytest.approx((0., exp(-.5/20)))
+        assert samples[0][4] == pytest.approx(exp(-.5/20))

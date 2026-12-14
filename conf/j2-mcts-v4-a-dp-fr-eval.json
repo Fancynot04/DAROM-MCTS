@@ -1,6 +1,6 @@
 {
   "binary": "inputs/sumo",
-  "checkpoint": "outputs/train-c1/round-60/update/model.pt",
+  "checkpoint": "outputs/train-c0.2/round-60/update/model.pt",
   "contract": "src.j2_mcts_v4_contract",
   "environments": 1,
   "native": "inputs/Native",
@@ -9,7 +9,7 @@
     "searches": 128,
     "microsteps": 1200,
     "max_depth": 20,
-    "c": 1,
+    "c": 0.2,
     "exploration": 1.5,
     "virtual_loss": 1,
     "batch_size": 8,

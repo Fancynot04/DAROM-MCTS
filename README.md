@@ -46,7 +46,7 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 
 父进程结算每次推演后照常更新访问数和 Q。若某个动作直接导致硬失败，或其后继节点已确认无解，则后续 PUCT 和最终选取均跳过该动作。仅当节点的合法动作集合非空且每个动作均已确认失败时，才标记该节点无解并向上递推。未探索或在途动作、网络估值、深度和预算上限均不能作为证明。该判断仅适用于当前仿真快照和离散动作集合，依赖可重复的状态转移。
 
-π 只按剩余动作的访问数归一化，原始访问和 Q 保留在 `root_stats`。根节点确认无解时，两组都将整条轨迹（含最终状态）用于 S=0、F=1 的价值学习，最终状态的 π 记为 null，训练时以零向量跳过该行策略损失。若未证明无解且没有有效访问，仍按 `no_valid_action` 中断，整回合不生成标签。
+π 只按剩余动作的访问数归一化，`root_stats` 保留各动作的访问数和 Q，包括已排除的动作。根节点确认无解时，整条轨迹按失败处理，终局步的 S=0、F=1、S 权重为 1，之前各步按距终局的秒数衰减。终局步的 π 记为 null，训练时以零向量跳过该行策略损失。若未证明无解且没有有效访问，仍按 `no_valid_action` 中断，整回合不生成标签。
 
 每次决策记录根节点标志 `dead_end`、本次新增无解节点数 `dead_end_nodes`、单次最多连续标记层数 `dead_end_max_propagation_depth`、被排除的根动作数 `dead_end_root_actions` 及其累计访问数 `dead_end_removed_visits`。确认根无解时若搜索次数和微步预算仍足够再尝试一个宏步，`dead_end_early_stop` 为真。汇总结果用 `dead_end_episodes` 单列回合数，碰撞仍按实际轨迹统计。
 
@@ -56,36 +56,62 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 
 父进程为每条路径预留一次搜索和相应微步数，返回后按实际推进结算。首次访问与深入搜索共用当次预算，继承访问不扣预算。未扩展叶子在途时改选其他可用路径，完成或中断均撤销虚拟损失。独立推理进程满批或到达等待时间即返回。搜索结束前收齐在途结果，按有效访问数选择动作，并列时依次比较 Q 和原动作顺序。
 
-共享两层 256 单元 ReLU 网络，策略头屏蔽非法项，价值头输出两个 Sigmoid 分量。按完整回合结局 z 和剩余仿真秒数训练 `S = z exp(−(T−t)/250)`、`F = 1−z`。回传每条边时仅对 S 乘以 `exp(−Δt/250)`，以 `S−cF` 更新 Q。逐轮继承权重。中断不生成样本，不引入模型晋升门槛。
+每次成功复用子树时，先从叶向根对继承访问打一次折，再派发新搜索。未访问的边保持 0。已访问的边取 `N′ = max(1, round(N × reuse_visit_decay), 已折扣的子边访问数之和)`。最后一项保证父边访问数足以覆盖各子动作的保底次数。停在叶子估值的访问只经过父边，因此父边访问数可以更大。S、F 和 Q 的累计和均乘以 `N′/N`，均值不变。新访问按 1 次计入。未被排除的已访问动作按 `argmax(N)` 选择，策略标签为 `π(a) = N(a)/ΣN`，其余动作概率为 0。
+
+共享两层 256 单元 ReLU 网络，策略头屏蔽非法项，价值头输出两个 Sigmoid 分量。示范预训练和策略迭代使用相同的标签。设 `d = T−t` 为距本回合终局的仿真秒数，`τs = speed_time_scale`，`τf = fail_decay_scale`。
+
+| 已判定的结局 | S 目标 | F 目标 | S 损失权重 w |
+| --- | ---: | ---: | ---: |
+| 严格到达 | `exp(−d/τs)` | 0 | 1 |
+| 碰撞、紧急制动、错过出口、停滞、超时或 DeadEnd | 0 | `exp(−d/τf)` | `exp(−d/τf)` |
+
+每批的 S 损失为 `Σ wᵢ(S预测ᵢ−S目标ᵢ)² / Σ wᵢ`，若权重全为 0 则该项为 0。F 仍按所有样本的均方误差训练，策略交叉熵仅对有策略标签的样本取平均。以默认参数为例，失败前 20 秒的 F 目标和 S 权重均约为 0.368，失败前 80 秒均约为 0.018。F 表示按时间衰减的失败回报，不能直接解读为最终失败概率。
+
+从终局或网络叶值向上回传时，每经过一条实际耗时 Δt 秒的边，先计算 `S ← S × exp(−Δt/τs)` 和 `F ← F × exp(−Δt/τf)`，再累计 `S−cF`，取访问均值作为 Q。最后一个宏步按实际微步数折算时长。硬失败证明与打分独立。逐轮继承权重，中断不生成样本。
 
 策略迭代时 π、S、F 共用同一批状态，保留采集时的搜索分布和整条轨迹的终局标签，不按成败分层。当轮没有有效样本时停止并报错。每次启动独立建池，外部检查点只提供初始权重。以下两种模式互斥。
 
-- **全历史回放**。设置顶层 `replay_volume=10` 和 `fit.epochs=1`，保留本次运行全部经验。当轮新增 N 个有效状态、此前有 H 个状态时，使用全部 N 个新状态，再从历史状态中等概率无放回抽取 `min(9N, H)` 个，合并打乱后分批更新。首轮只学习新数据一次。10 是总样本量相对新增量的上限。不同轮次的同一交通种子按独立轨迹保留。
+- **全历史回放**。设置顶层 `replay_volume=V`（正整数）和 `fit.epochs=1`，保留本次运行全部经验。当轮新增 N 个有效状态、此前有 H 个状态时，使用全部 N 个新状态，默认按轮龄加权无放回抽取至多 `min((V−1)N, H)` 个历史状态，合并打乱后分批更新。首轮只学习新数据一次。V 是总样本量相对新增量的上限。不同轮次的同一交通种子按独立轨迹保留。
 - **滑动窗口**。未指定 `replay_volume` 时使用 `replay_rounds`（默认 10，含当轮）。每个 epoch 从窗口中无放回均匀抽取 N 个状态，设为 1 只使用当轮经验。
+
+#### 回放衰减与策略窗口
+
+以下两个顶层参数只允许在 `stage="iterate"` 时提供。全历史回放默认开启衰减和策略窗口。若要恢复原有的均匀抽样顺序和不限轮次的策略训练，请显式设置 `"replay_round_decay": 1.0` 和 `"policy_window_rounds": null`。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `replay_round_decay` | 全历史 `0.9`，滑动窗口 `1.0` | 取值范围为 `(0, 1]`。只有全历史回放可设为小于 1 的值，影响三个头共同使用的历史样本。 |
+| `policy_window_rounds` | `10` | 两种回放均可使用。设为正整数 W 后，仅最近 W 轮（含当轮）且有原始策略标签的样本参与策略训练。设为 1 时仅训练当轮策略，设为 `null` 时不限轮次。 |
+
+设轮龄 `a = 当前轮次 − 采集轮次`。当衰减系数 `d < 1` 时，每条历史样本的权重为 `w = d^a`，抽取条数为 `min((V−1)N, H, round(Σw))`。按 Python 的 `round` 取整，允许抽取 0 条历史样本。用 `fit.seed` 派生的当轮随机流为各历史样本生成独立的 `u ∈ (0, 1)`，按 `a × log(d) − log(−log(u))` 从大到小无放回选取。若第 2 轮和第 1 轮各有 100 条样本，设置 `replay_volume=10`、`replay_round_decay=0.8` 时，第 2 轮使用全部 100 条新样本和 80 条历史样本。
+
+策略交叉熵只按当前小批次中有策略标签且轮龄小于 W 的样本数取平均。超窗样本和无策略标签的 DeadEnd 终局行不计入分母。若整批均无有效策略标签，策略损失为 0，启用窗口时跳过该批的策略头更新。S 和 F 仍使用整批样本，沿用各自的损失权重及归一化方式。回放池保留原始标签。
 
 #### 全历史实验配置（V4-A-DP-FR）
 
-实验 `734a34` 使用提交 `59f0facf0355416013f650675952456bc62a1e06`。以下配置保留原始参数与种子，仅将机器相关路径改为相对工作目录的路径。
+当前冒烟、训练和评估配置统一设为 `c=0.2`。冒烟与训练均使用 `replay_volume=10`、`replay_round_decay=0.9`、`policy_window_rounds=10`。请使用与当前时间尺度匹配的初始权重（成功 100 秒、失败 20 秒）。
+
+复现历史实验 `734a34` 时，使用源码提交 `59f0facf0355416013f650675952456bc62a1e06` 和提交 `f668772` 中的原始配置模板。该实验使用 `c=1`、250 秒成功尺度、无衰减 F 和全历史均匀抽样。
 
 | 配置 | 用途与输入 |
 | --- | --- |
 | [冒烟](conf/j2-mcts-v4-a-dp-fr-smoke.json) | 两轮各 1 回合，第 2 轮验证 1 回合。独立输出，不用于正式初始化。 |
 | [训练](conf/j2-mcts-v4-a-dp-fr-train.json) | 从 `inputs/initial.pt` 开始，60 轮 × 10 回合，训练种子 46101–46300。每 5 轮验证 46401–46410。 |
-| [评估](conf/j2-mcts-v4-a-dp-fr-eval.json) | 读取 `outputs/train-c1/round-60/update/model.pt`，对 22001–22050 运行三档搜索，并与 `inputs/Native` 配对。 |
+| [评估](conf/j2-mcts-v4-a-dp-fr-eval.json) | 读取 `outputs/train-c0.2/round-60/update/model.pt`，对 22001–22050 运行三档搜索，并与 `inputs/Native` 配对。 |
 
 在远程仓库根目录运行。先将配置中的路径指向已准备的 SUMO 1.18.0 可执行文件、权重和数据。冒烟和训练共用 `inputs/traffic`、`inputs/medium-index.json` 和固定诊断集 `inputs/observations.json`。评估使用独立归档 `inputs/evaluation` 及其中的 `input-index.json`。这些外部输入不随配置发布。每次使用新的输出目录，若更改训练输出目录，需同步修改评估的 `checkpoint`。
 
 ```bash
 python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-smoke.json --output outputs/smoke
-python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-train.json --output outputs/train-c1
-python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-eval.json --output outputs/eval-c1
+python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-train.json --output outputs/train-c0.2
+python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-eval.json --output outputs/eval-c0.2
 ```
 
 `episodes_per_round` 须整除种子池大小。每遍用 `fit.seed` 初始化的同一随机流重新打乱，示例的 60 轮恰好遍历 3 次。省略该字段时每轮沿用原始种子列表。`manifest.json` 中的 `spec.seed_schedule` 记录实际轮次顺序。
 
 可选的 `validation` 在指定轮次更新后，用新模型、单环境、原搜索预算、无根噪声运行固定开发集。输出位于 `round-N/validation`，不进入训练和模型选择。开发种子不得与训练种子或正式保留集重叠。正式评估独立运行 `evaluate`，指定 `round-60/update/model.pt`、同样的 `search.max_depth=20` 和完整保留集，自动执行 128、64、32 三档。
 
-每轮 `update/training.json` 的 `samples` 和 `policy_samples` 只计当轮新增样本。`replay.sources` 按采集轮次记录模型哈希、回合种子、终局、样本数及该轮样本的累计抽取总次数。`replay.epochs` 记录实际更新步数和新旧、策略有效、失败样本数量。`pool_dead_end_samples` 包含所有 DeadEnd 轨迹的全程状态。
+迭代运行的 `manifest.json` 的 `spec` 和每轮 `update/training.json` 的 `replay` 都记录生效的 `replay_round_decay` 与 `policy_window_rounds`。训练日志顶层 `samples` 和 `policy_samples` 分别只计当轮新增样本和其中带原始策略标签的样本。`replay.sources` 按采集轮次记录模型哈希、回合种子、终局、样本数及该轮样本的累计抽取总次数。`replay.epochs` 记录实际更新步数、新旧样本数和失败样本数，其中 `policy_samples` 只计该 epoch 抽中且通过策略窗口筛选的有效策略样本。`pool_dead_end_samples` 包含池内所有 DeadEnd 轨迹的全程状态。
 
 可选顶层 `probes` 指向固定观测 JSON，含 `version`（观测版本）及 `states` 数组。每条提供 `seed`、`obs`、布尔掩码 `legal`。风险样本另填 `lead_s` 和布尔值 `failed`，成功对照使用对应失败样本的提前秒数。换道样本另填 `side`（1 右、2 左）。禁止正式保留种子。首轮同时测量初始权重，逐轮在 `update/probes.json` 记录两类状态的 S/F 均值、F 的 AUROC、目标方向概率、策略熵和上一轮到当前轮的 KL。固定训练轨迹用于诊断遗忘，泛化表现单独看开发集。
 
@@ -107,7 +133,7 @@ python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-eval.json --output out
 
 计时从开始读取当前观测到首次提交本车动作。500 ms 是统计阈值，不强制截断搜索。每组每档汇总所有实际提交的决策，报告样本数、P95、P99、最大值（单位秒）、按时比例（≤500 ms）、超时次数及比例（>500 ms）。无提交的决策不计入分母，空样本的时延和比例记为空。对照各档的到达率、碰撞率、无有效动作和计算中断情况解读时延。
 
-仅在 `iterate` 的在线采集阶段加入根节点狄利克雷噪声。两组每次决策都在当前合法动作上抽取一次 `η ~ Dirichlet(α, …, α)`，根节点 PUCT 用 `(1−ε)P + εη`。默认 ε 为 0.15，α 为 0.3。复用子树时重新抽样，保留原始先验和已有统计。更深节点、V3-B 示范回放和评估均不加噪声。实际动作仍按有效访问次数选择。
+仅在 `iterate` 的在线采集阶段加入根节点狄利克雷噪声。两组每次决策都在当前合法动作上抽取一次 `η ~ Dirichlet(α, …, α)`，根节点 PUCT 用 `(1−ε)P + εη`。默认 ε 为 0.15，α 为 0.3。复用子树时保留网络先验，访问打折后重新抽样。更深节点、V3-B 示范回放和评估均不加噪声。实际动作仍按有效访问次数选择。
 
 训练随机种子、轮次和交通种子共同确定每回合的噪声序列。每条决策的 `root_stats` 同时记录网络先验 `prior` 和搜索先验 `search_prior`，`manifest.json` 记录生效的噪声参数。异步分支返回顺序仍可能影响搜索结果。
 
@@ -127,7 +153,18 @@ python -B -m src.j2_mcts_v4 --config /path/to/run.json --output /path/to/new-out
 | `iterate` | `checkpoint` 指向初始模型，另传 `rounds`、`search`、`fit`。可选回放、种子轮换、根噪声、固定观测和开发验证设置见上文。每轮生成 `round-N/update/model.pt` 和训练损失。不同 c 使用独立运行目录。 |
 | `evaluate` | 传 `checkpoint` 和基准 `search`（`searches=128`、`microsteps=1200`）。一次运行自动生成 `search-128/`、`search-64/`、`search-32/` 三套结果。可用 `native` 指向同种子 Native 归档，只在双方到达时计算行程时间差。 |
 
-- `search` 必填 `workers`（8/16/32）、`searches`（基准 128）、`microsteps`（基准 1200）、`c`、`exploration`、`virtual_loss`、`batch_size`（推理批量）和 `wait_ms`（首个叶子开始等待的毫秒数）。
+三个阶段的 `manifest.json` 均在 `spec.search` 写入下列生效值，省略时使用默认值。示范预训练只使用两个时间尺度，无需提供搜索预算。
+
+| search 字段 | 默认值 | 约束与作用 |
+| --- | ---: | --- |
+| `c` | 0.2 | 有限非负数，可取小数。控制 Q 中 F 的扣分系数。 |
+| `speed_time_scale` | 100.0 | 有限正数，单位秒。控制成功目标和 S 回传。 |
+| `fail_decay_scale` | 20.0 | 有限正数，单位秒。控制失败目标、失败样本的 S 权重和 F 回传。 |
+| `reuse_visit_decay` | 0.3 | 范围 (0, 1]，取 1 保留全部继承访问。 |
+
+配置兼容旧字段 `search.success_tau_s`，与 `speed_time_scale` 只能填一个。训练记录和检查点保存两个时间尺度。加载时检查尺度是否一致。旧检查点缺少成功尺度时按 250 秒读取，缺少失败尺度时提示旧 F 未折扣。建议用同一组新尺度从 `expert` 生成初始模型，再迭代和评估。不同 c 或时间尺度的经验不能混入同一回放池。
+
+- `iterate` 和 `evaluate` 的 `search` 必填 `workers`（8/16/32）、`searches`（基准 128）、`microsteps`（基准 1200）、`exploration`、`virtual_loss`、`batch_size`（推理批量）和 `wait_ms`（首个叶子开始等待的毫秒数）。
 - `fit` 必填 `optimizer`（Adam 或 SGD）、`lr`、`epochs`、`batch_size`、`seed`（训练种子）和 `weights`（按策略交叉熵、S 均方误差、F 均方误差顺序填写三个正权重）。
 - `manifest.json` 保存配置与源码指纹。各阶段的 `results.json` 汇总实际回合数、严格到达、碰撞、每小时完成回合数及从提取观测到首个实际提交的 P95、P99、超过 500 ms 比例。无提交步骤不进入时延分母。对照 TTC 仅取当前车道前车。各回合 `decisions.jsonl` 保留观测、策略、有效访问、根统计、深度分布和覆盖率，`steps.jsonl` 保存微步控制与交通轨迹。
 

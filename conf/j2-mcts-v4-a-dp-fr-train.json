@@ -25,7 +25,7 @@
     "searches": 128,
     "microsteps": 1200,
     "max_depth": 20,
-    "c": 1,
+    "c": 0.2,
     "exploration": 1.5,
     "virtual_loss": 1,
     "batch_size": 8,
@@ -58,6 +58,8 @@
   "traffic_index": "inputs/medium-index.json",
   "episodes_per_round": 10,
   "replay_volume": 10,
+  "replay_round_decay": 0.9,
+  "policy_window_rounds": 10,
   "validation": {
     "every": 5,
     "seeds": [46401, 46402, 46403, 46404, 46405, 46406, 46407, 46408, 46409, 46410]
