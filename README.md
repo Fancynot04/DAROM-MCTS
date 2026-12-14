@@ -96,7 +96,7 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 | 配置 | 用途与输入 |
 | --- | --- |
 | [冒烟](conf/j2-mcts-v4-a-dp-fr-smoke.json) | 两轮各 1 回合，第 2 轮验证 1 回合。独立输出，不用于正式初始化。 |
-| [训练](conf/j2-mcts-v4-a-dp-fr-train.json) | 从 `inputs/initial.pt` 开始，60 轮 × 10 回合，训练种子 46101–46300。每 5 轮验证 46401–46410。 |
+| [训练](conf/j2-mcts-v4-a-dp-fr-train.json) | 从 `inputs/new_initial_100s.pt` 开始，60 轮 × 10 回合，训练种子 46101–46300。每 5 轮验证 46401–46410。 |
 | [评估](conf/j2-mcts-v4-a-dp-fr-eval.json) | 读取 `outputs/train-c0.2/round-60/update/model.pt`，对 22001–22050 运行三档搜索，并与 `inputs/Native` 配对。 |
 
 在远程仓库根目录运行。先将配置中的路径指向已准备的 SUMO 1.18.0 可执行文件、权重和数据。冒烟和训练共用 `inputs/traffic`、`inputs/medium-index.json` 和固定诊断集 `inputs/observations.json`。评估使用独立归档 `inputs/evaluation` 及其中的 `input-index.json`。这些外部输入不随配置发布。每次使用新的输出目录，若更改训练输出目录，需同步修改评估的 `checkpoint`。

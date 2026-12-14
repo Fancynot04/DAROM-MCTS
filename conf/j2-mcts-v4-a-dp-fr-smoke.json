@@ -1,6 +1,6 @@
 {
   "binary": "inputs/sumo",
-  "checkpoint": "inputs/initial.pt",
+  "checkpoint": "inputs/new_initial_100s.pt",
   "contract": "src.j2_mcts_v4_contract",
   "environments": 1,
   "fit": {
@@ -26,6 +26,9 @@
     "microsteps": 120,
     "max_depth": 20,
     "c": 0.2,
+    "speed_time_scale": 100.0,
+    "fail_decay_scale": 20.0,
+    "reuse_visit_decay": 0.3,
     "exploration": 1.5,
     "virtual_loss": 1,
     "batch_size": 8,

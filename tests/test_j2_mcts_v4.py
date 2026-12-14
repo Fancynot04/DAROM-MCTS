@@ -933,12 +933,14 @@ def test_fr_configs_and_default_policy_window():
     for run in ("smoke", "train", "eval"):
         path = Path(__file__).resolve().parents[1] / "conf" / f"j2-mcts-v4-a-dp-fr-{run}.json"
         spec = json.loads(path.read_text())
+        assert {"speed_time_scale", "fail_decay_scale", "reuse_visit_decay", "c"} <= spec["search"].keys()
         search = SearchConfig(**spec["search"])
         assert (search.c, search.reuse_visit_decay, search.speed_time_scale, search.fail_decay_scale) == (.2, .3, 100, 20)
         if run == "eval":
             assert spec["checkpoint"] == "outputs/train-c0.2/round-60/update/model.pt"
             assert not {"replay_round_decay", "policy_window_rounds"} & spec.keys()
         else:
+            assert spec["checkpoint"] == "inputs/new_initial_100s.pt"
             assert spec["replay_volume"] == replay.volume
             assert spec["replay_round_decay"] == replay.replay_round_decay
             assert spec["policy_window_rounds"] == replay.policy_window_rounds
