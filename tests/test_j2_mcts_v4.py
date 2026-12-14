@@ -91,6 +91,52 @@ def test_no_duplicate_outstanding_leaf_and_tie_break():
     assert s.decision()["action"] == 1
 
 
+def test_fresh_root_dispatches_all_first_visits_then_descends_while_pending():
+    s = tree(size=3)
+    s.root_priors = {0: 1., 1: 0., 2: 0.}
+    assert s.reserve(0).actions == (0,)
+    assert s.reserve(1).actions == (1,)
+    s.complete(0, [5], child=node(2), value=Value(1., 0.))
+    # The free slot must cover action 2 even though action 0 now has high Q.
+    assert s.reserve(2).actions == (2,)
+    s.complete(2, [2], outcome=Outcome("Collision", False, True))
+    assert s.reserve(3).actions == (0, 0)  # Action 1 is still awaiting inference.
+    assert s.completed == 2 and s.reserved == 15 and s.spent == 7
+    assert s.decision()["coverage"] == pytest.approx(2/3)
+    assert s.reserve(4).actions == (0, 1)
+    assert s.reserve(5) is None  # All remaining leaves are in flight.
+    s.complete(3, [5, 5], child=node(), value=Value(.8, 0.))
+    s.complete(1, [5], child=node(), value=Value(0., 1.))
+    assert s.decision()["coverage"] == 1.
+    assert s.decision()["pi"][:3] == pytest.approx([2/3, 1/3, 0.])
+    s.cancel_all()
+    assert s.spent == 22 and not s.reserved and not s.pending
+
+
+@pytest.mark.parametrize("searches,steps", [(1, 1200), (128, 5), (128, 1200)])
+def test_reused_root_prioritizes_first_dispatch_without_waiting(searches, steps):
+    s = tree(size=3, searches=searches, steps=steps)
+    inherited = s.root.edges[0]
+    inherited.n, inherited.w, inherited.child = 80, 68., node()
+    s.root_priors = {0: .99, 1: 0., 2: .01}
+    assert s.reserve(0).actions == (2,)
+    if searches == 1 or steps == 5:
+        s.complete(0, [5], child=node(), value=Value(.5, 0.))
+        assert s.reserve(1) is None
+        assert s.decision()["coverage"] == pytest.approx(2/3)
+        assert s.decision()["action"] == 0 and not s.root.dead_end
+    else:
+        assert s.reserve(1).actions == (1,)
+        assert s.reserve(2).actions == (0, 0)
+        assert s.completed == 0 and s.reserved == 20
+        s.complete(1, [5], child=node(), value=Value(.4, 0.))
+        s.complete(0, [5], child=node(), value=Value(.5, 0.))
+        assert s.decision()["coverage"] == 1.
+        s.cancel_all()
+    assert (inherited.n, inherited.w) == (80, 68.)
+    assert s.spent == 5 * s.completed and not s.reserved
+
+
 def test_invalid_prior():
     with pytest.raises(ValueError):
         Node.expand("root", [True] + [False]*14, [.5, .5] + [0.]*13)
@@ -126,9 +172,13 @@ def test_reused_root_noise_changes_selection_but_not_network_priors_or_descendan
     from src import j2_mcts_v4_runtime as runtime
 
     root = node(2)
+    # With both first visits inherited, root noise can affect PUCT immediately.
+    root.edges[0].child = node()
+    root.edges[0].n = 1
+    root.edges[0].w = .1
     root.edges[1].child = node(2)
-    root.edges[1].n = 1
-    root.edges[1].w = .1
+    root.edges[1].n = 2
+    root.edges[1].w = .2
     state = runtime.State("root", (), (True, True) + (False,)*13)
     branches = SimpleNamespace(started=0, reaped=0, peak_inflight=0)
     draws = []
@@ -148,8 +198,8 @@ def test_reused_root_noise_changes_selection_but_not_network_priors_or_descendan
     assert draws == [root] and row["reused"] and child is root.edges[1].child
     assert row["root_stats"][1]["search_prior"] == 1.
     assert row["root_stats"][1]["prior"] == root.edges[1].prior == .5
-    assert root.edges[1].n == 1 and root.edges[1].w == .1
-    assert Search(root, tree().config).reserve(1).actions == (0,)
+    assert root.edges[1].n == 2 and root.edges[1].w == .2
+    assert Search(root, tree().config).reserve(1).actions == (0, 0)
 
 
 def test_partial_labeled_expert_and_joint_round(tmp_path):

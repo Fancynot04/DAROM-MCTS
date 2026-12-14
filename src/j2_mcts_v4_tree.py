@@ -241,6 +241,15 @@ class Search:
             prior = self.root_priors[i] if depth == 0 and self.root_priors is not None else edge.prior
             return q + scale * prior / (1 + total)
 
+        if depth == 0:
+            # Dispatch missing first visits before PUCT. In-flight visits can
+            # overlap with descent through already expanded root actions.
+            missing = (i for i, edge in node.edges.items()
+                       if not edge.n and not edge.pending and not edge.dead_end)
+            first = max(missing, key=score, default=None)
+            if first is not None:
+                return Ticket((first,), (node.edges[first],))
+
         for i in sorted(node.edges, key=score, reverse=True):
             edge = node.edges[i]
             if edge.dead_end:
