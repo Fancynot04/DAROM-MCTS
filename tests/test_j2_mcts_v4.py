@@ -138,6 +138,121 @@ def test_first_failure_filter_and_no_fallback():
     assert s.decision()["coverage"] == 1.
 
 
+def test_lc_rollout_only_reserves_unvisited_root_lane_changes():
+    cfg = tree().config
+    assert cfg.lc_rollout_macros == 0
+    for bad in (-1, True, 2.5, "5", None):
+        with pytest.raises(ValueError, match="lc_rollout_macros"):
+            replace(cfg, lc_rollout_macros=bad)
+    with pytest.raises(ValueError, match="1200"):
+        replace(cfg, lc_rollout_macros=5, microsteps=1201)
+    search = Search(node(3), replace(cfg, lc_rollout_macros=5))
+    straight, right, left = [search.reserve(i) for i in range(3)]
+    assert [t.actions for t in (straight, right, left)] == [(0,), (1,), (2,)]
+    assert [t.cost for t in (straight, right, left)] == [5, 30, 30]
+    assert search.reserved == 65 and search.reserve(3) is None
+    child = node(2)
+    child.edges[0].terminal = Outcome("Collision", False, True)
+    search.complete(1, [5], child=child, value=Value(.5, .2), rollout_steps=25)
+    deeper = search.reserve(3)
+    assert deeper.actions == (1, 1) and deeper.cost == 10 and not deeper.lc_rollout_macros
+    search.cancel_all()
+    assert search.spent == 30 and not search.reserved
+    # An inherited visit at the depth cap may be evaluated again, without a suffix.
+    reused = Search(child, replace(search.config, max_depth=1))
+    first = reused.reserve(0)
+    assert first.cost == 30
+    reused.complete(0, [5], child=node(), value=Value(.5, .1), rollout_steps=25)
+    assert Search(child, reused.config).reserve(0).cost == 5
+
+
+def test_lc_rollout_concurrent_reservations_and_actual_budget():
+    search = Search(node(3), replace(tree().config, lc_rollout_macros=5))
+    search.spent = 1142
+    assert [search.reserve(i).cost for i in range(3)] == [5, 30, 20]
+    assert search.spent + search.reserved == 1197 and search.reserve(3) is None
+    search.complete(2, [5], child=node(), value=Value(0, 1), rollout_steps=7)
+    assert search.spent == 1154 and search.reserved == 35
+    assert search.reserve(3).actions == (2, 0)
+    assert search.spent + search.reserved == 1199
+    search.complete(1, [5], child=node(), value=Value(.8, .1), rollout_steps=25)
+    search.complete(0, [5], outcome=Outcome("Collision", False, True))
+    search.complete(3, [5, 5], child=node(), value=Value(.9, 0))
+    assert search.spent == 1199 and not search.reserved and search.reserve(4) is None
+    assert search.depths == {1: 3, 2: 1}
+    limited = Search(node(2), replace(search.config, microsteps=10))
+    limited.reserve(0)
+    assert limited.reserve(1).lc_rollout_macros == 0
+    with pytest.raises(ValueError, match="rollout duration"):
+        limited.complete(1, [5], child=node(), value=Value(1, 0), rollout_steps=1)
+
+
+@pytest.mark.parametrize("stop,reason,expected_steps", [
+    (1, "Collision", 2), (2, "Collision", 7), (3, "Arrived", 12), (None, None, 30),
+])
+def test_lc_rollout_worker_and_backup(monkeypatch, stop, reason, expected_steps):
+    from types import SimpleNamespace as NS
+    from src import j2_mcts, j2_mcts_v4_runtime as runtime
+    from src.j2_mcts_v4_contract import contract
+
+    actions, requests = [], []
+    env = NS(has_pre_action_missed_exit=lambda: False)
+    live = NS(env=env)
+
+    def advance(worker, action):
+        assert worker is live
+        actions.append(action)
+        return (2, {"reason": reason}) if len(actions) == stop else (5, None)
+
+    # Different legal masks and observations at the real leaf and at the endpoint.
+    def legal(_):
+        i = 1 if len(actions) <= 1 else 0
+        return (runtime.ACTION_ORDER[i],)
+
+    def predict(request):
+        requests.append(request)
+        assert request[:3] == (0, (1.,), mask)
+        if stop is None:
+            assert request[3] == ((6.,), (True,) + (False,)*14)
+        else:
+            assert len(request) == 3
+
+    mask = (False, True) + (False,)*13
+    model = NS(send=predict, recv=lambda: [(0, list(map(float, mask)), (.8, .4))])
+    jobs = {}
+    driver = NS(obs_dim=1, observe=lambda *_: (len(actions),), outcome=contract.outcome)
+
+    def dispatch(key, path, extra):
+        assert path == (1,) and extra == 5
+        jobs[1] = key, runtime.simulate(live, path, driver, extra)
+
+    branches = NS(model=model, jobs=jobs, dispatch=dispatch, receive=jobs.pop, cancel=jobs.clear)
+    monkeypatch.setattr(runtime, "ready", lambda connections, _: [connections[-1]])
+    monkeypatch.setattr(runtime, "legal_actions", legal)
+    monkeypatch.setattr(runtime, "advance_macro", advance)
+    monkeypatch.setattr(runtime, "root_state", lambda _: str(len(actions)))
+    monkeypatch.setattr(j2_mcts, "reference_acceleration", lambda _: -1.8 if len(actions) == 1 else .9)
+    cfg = replace(tree(searches=1, c=.2).config, lc_rollout_macros=5, speed_time_scale=75, fail_decay_scale=12)
+    search = Search(Node.expand("root", mask, list(map(float, mask))), cfg)
+    row = runtime.run_search(search, branches)
+    expected = [runtime.ACTION_ORDER[1], (-2., 0.)] + [(1., 0.)]*4
+    assert actions == expected[:stop]
+    assert row["microsteps"] == expected_steps and row["depths"] == {1: 1}
+    assert not search.reserved and not search.pending
+    edge = search.root.edges[1]
+    if stop == 1:
+        assert not requests and edge.terminal.hard and row["dead_end"] and row["action"] is None
+    else:
+        assert len(requests) == 1 and row["action"] == 1 and not row["dead_end"]
+        assert edge.terminal is None and edge.child.matches("1", mask)
+        assert edge.child.edges[1].n == 0 and edge.child.edges[1].child is None
+    s, f = (.8, .4) if stop is None else ((1., 0.) if reason == "Arrived" else (0., 1.))
+    seconds = expected_steps / 10
+    assert edge.sum_s == pytest.approx(s * exp(-seconds/75))
+    assert edge.sum_f == pytest.approx(f * exp(-seconds/12))
+    assert edge.q == pytest.approx(edge.sum_s - .2 * edge.sum_f)
+
+
 def test_deeper_failure_with_unvisited_sibling_keeps_ancestor():
     s = tree(size=1)
     s.reserve(1)
@@ -439,11 +554,37 @@ def test_value_only_gradient_with_mask():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters())
 
 
-def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path):
+def test_lc_rollout_mixed_batch_keeps_leaf_policy_and_endpoint_value():
+    from types import SimpleNamespace as NS
+    from src.agents.j2_mcts_v4 import serve
+
+    straight = (True,) + (False,)*14
+    change = (False, True) + (False,)*13
+    messages = iter([(7, (.1,), change, ((.6,), straight)), (3, (.2,), straight),
+                     (1, (.3,), straight, ((.9,), change)), None])
+    replies = []
+    conn = NS(send=replies.append, recv=lambda: next(messages), poll=lambda _: True)
+
+    class Model(torch.nn.Module):
+        def forward(self, obs, legal):
+            assert len(obs) == 5
+            return torch.zeros_like(legal, dtype=torch.float).masked_fill(~legal, -torch.inf), torch.cat((obs, 1-obs), 1)
+
+    serve(conn, Model(), 3, 1)
+    ready, batch = replies
+    assert ready == "ready"
+    for (key, policy, value), (expected, mask, s) in zip(batch, [(7, change, .6), (3, straight, .2),
+                                                                (1, straight, .9)], strict=True):
+        assert key == expected and policy == list(mask)
+        assert value == pytest.approx((s, 1-s))
+
+
+@pytest.mark.parametrize("extra,budget", [(0, 120), (5, 1200)])
+def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path, extra, budget):
     import os
     from types import SimpleNamespace
     from src.agents.j2_mcts_v4 import PolicyValue
-    from src.j2_mcts_v4_runtime import State, inference, plan
+    from src.j2_mcts_v4_runtime import Simulation, State, inference, plan
 
     class FakeBranches:
         def __init__(self, conn):
@@ -451,19 +592,21 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path):
             self.jobs = {}
             self.started = self.reaped = self.peak_inflight = 0
 
-        def dispatch(self, key, actions):
+        def dispatch(self, key, actions, lc_rollout_macros):
             r, w = os.pipe()
             os.close(w)
-            self.jobs[r] = key, actions
+            self.jobs[r] = key, actions, lc_rollout_macros
             self.started += 1
             self.peak_inflight = max(self.peak_inflight, len(self.jobs))
 
         def receive(self, fd):
             # Return the newest pending path first to exercise ticket matching.
             fd = next(reversed(self.jobs))
-            key, actions = self.jobs.pop(fd)
+            key, actions, macros = self.jobs.pop(fd)
             os.close(fd)
-            return key, ([5]*len(actions), None, State(str(actions), (1., 0.), (True,)*15))
+            leaf = State(str(actions), (1., 0.), (True,)*15)
+            endpoint = ((0., 1.), (True,) + (False,)*14) if macros else None
+            return key, Simulation([5]*len(actions), leaf=leaf, rollout_steps=5*macros, rollout_input=endpoint)
 
         def cancel(self):
             for fd in self.jobs:
@@ -474,12 +617,15 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path):
     path = tmp_path / "initial.pt"
     torch.save(dict(model=PolicyValue(2).state_dict(), version="fake", obs_dim=2,
                     speed_time_scale=100, fail_decay_scale=20), path)
-    config = tree(steps=120, searches=32).config
+    config = replace(tree(steps=budget, searches=128 if extra else 32).config, lc_rollout_macros=extra)
     with inference(path, config, contract) as conn:
         branches = FakeBranches(conn)
         row, child = plan(State("root", (1., 0.), (True,)*15), None, config, branches)
     assert row["completed"] == row["forks"] == sum(row["visits"])
-    assert 0 < row["microsteps"] <= 120 and row["peak_inflight"] <= config.workers
+    assert 0 < row["microsteps"] <= budget and row["peak_inflight"] <= config.workers
+    # All ten legal lane changes get exactly one suffix with the full budget.
+    tree_steps = sum(5 * depth * n for depth, n in row["depths"].items())
+    assert row["microsteps"] == tree_steps + 10 * extra * 5
     assert not branches.jobs and child is not None
 
 
@@ -935,6 +1081,7 @@ def test_fr_configs_and_default_policy_window():
         spec = json.loads(path.read_text())
         assert {"speed_time_scale", "fail_decay_scale", "reuse_visit_decay", "c"} <= spec["search"].keys()
         search = SearchConfig(**spec["search"])
+        assert search.lc_rollout_macros == 5
         assert (search.c, search.reuse_visit_decay, search.speed_time_scale, search.fail_decay_scale) == (.2, .3, 100, 20)
         if run == "eval":
             assert spec["checkpoint"] == "outputs/train-c0.2/round-60/update/model.pt"
@@ -1104,11 +1251,11 @@ def test_branch_exit_is_terminal_on_the_causing_edge(monkeypatch):
     monkeypatch.setattr(runtime, "legal_actions", lambda _: runtime.ACTION_ORDER)
     monkeypatch.setattr(runtime, "advance_macro", advance)
     monkeypatch.setattr(runtime, "capture", lambda *_: pytest.fail("terminal leaf must not be evaluated"))
-    steps, end, leaf = runtime.simulate(NS(env=env), (0, 1), contract)
-    assert steps == [5] and end == Outcome("Missed Exit", False, True) and leaf is None
+    result = runtime.simulate(NS(env=env), (0, 1), contract)
+    assert result.steps == [5] and result.outcome == Outcome("Missed Exit", False, True) and result.leaf is None
     s = tree(size=1)
     s.reserve(0)
-    s.complete(0, steps, outcome=end)
+    s.complete(0, result.steps, outcome=result.outcome)
     assert s.decision()["action"] is None
     with pytest.raises(RuntimeError, match="Unclassified"):
         runtime.adjudicate(env, {"reason": "UnknownRemoval"}, contract)

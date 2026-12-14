@@ -28,14 +28,13 @@ from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
 from src.j2_mcts_v4_train import FitConfig, FixedProbes, ReplayWindow, fit
-from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig, SearchOptions, check_c
+from src.j2_mcts_v4_tree import EVALUATION_MICROSTEPS, Outcome, RootNoise, SearchConfig, SearchOptions, check_c
 
 if _affinity is not None:
     restore_affinity(_affinity)
 
 
 EVALUATION_SEARCHES = (128, 64, 32)
-EVALUATION_MICROSTEPS = 1200
 
 
 def contract_for(name):

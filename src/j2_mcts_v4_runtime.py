@@ -12,7 +12,7 @@ import subprocess
 import sys
 from time import perf_counter
 
-from src.j2_mcts import ACTION_ORDER, advance_macro, legal_actions, root_state
+from src.j2_mcts import ACTION_ORDER, advance_macro, following_acceleration, legal_actions, root_state
 from src.j2_mcts_fork import ForkDeadline, ForkRollouts, require_single_thread
 from src.j2_mcts_v4_tree import DrivingContract, Node, Outcome, Search, Value
 
@@ -24,12 +24,17 @@ class State:
     legal: tuple[bool, ...]
 
 
-def capture(env, contract: DrivingContract):
+def observation(env, contract: DrivingContract):
     actions = legal_actions(env)
     mask = tuple(a in actions for a in ACTION_ORDER)
     obs = tuple(map(float, contract.observe(env, mask)))
     if not any(mask) or len(obs) != contract.obs_dim or not all(map(isfinite, obs)):
         raise ValueError("Invalid observation or action mask")
+    return obs, mask
+
+
+def capture(env, contract: DrivingContract):
+    obs, mask = observation(env, contract)
     return State(root_state(env), obs, mask)
 
 
@@ -42,7 +47,19 @@ def adjudicate(env, terminal, contract):
     return result
 
 
-def simulate(live, actions, contract):
+@dataclass
+class Simulation:
+    steps: list[int]
+    outcome: Outcome | None = None
+    leaf: State | None = None
+    rollout_steps: int = 0
+    rollout_value: Value | None = None
+    rollout_input: tuple[tuple[float, ...], tuple[bool, ...]] | None = None
+
+
+def simulate(live, actions, contract, lc_rollout_macros=0):
+    if lc_rollout_macros and (len(actions) != 1 or not ACTION_ORDER[actions[0]][1]):
+        raise ValueError("Rollout requires a single root lane change")
     steps = []
     for i in actions:
         if ACTION_ORDER[i] not in legal_actions(live.env):
@@ -51,8 +68,20 @@ def simulate(live, actions, contract):
         steps.append(count)
         outcome = adjudicate(live.env, terminal, contract)
         if outcome:
-            return steps, outcome, None
-    return steps, None, capture(live.env, contract)
+            return Simulation(steps, outcome=outcome)
+
+    result = Simulation(steps, leaf=capture(live.env, contract))
+    for _ in range(lc_rollout_macros):
+        # Zero intent leaves the existing SUMO lane-change request untouched.
+        count, terminal = advance_macro(live, (following_acceleration(live.env), 0.))
+        result.rollout_steps += count
+        outcome = adjudicate(live.env, terminal, contract)
+        if outcome:
+            result.rollout_value = outcome.value
+            return result
+    if lc_rollout_macros:
+        result.rollout_input = observation(live.env, contract)
+    return result
 
 
 @contextmanager
@@ -95,7 +124,7 @@ class Branches(ForkRollouts):
         self.contract = contract
         self.jobs = {}
 
-    def dispatch(self, key, actions):
+    def dispatch(self, key, actions, lc_rollout_macros):
         require_single_thread()
         read, write = os.pipe()
         try:
@@ -109,7 +138,7 @@ class Branches(ForkRollouts):
                 self.model.close()
                 for fd in (*self.jobs, read):
                     os.close(fd)
-                self._child(write, lambda live: simulate(live, actions, self.contract))
+                self._child(write, lambda live: simulate(live, actions, self.contract, lc_rollout_macros))
             finally:
                 os._exit(1)
         os.close(write)
@@ -168,26 +197,31 @@ def run_search(search, branches, deadline=None):
                     break
                 if deadline is not None and perf_counter() >= deadline:
                     raise ForkDeadline("Episode wall limit reached")
-                branches.dispatch(serial, ticket.actions)
+                branches.dispatch(serial, ticket.actions, ticket.lc_rollout_macros)
                 serial += 1
             if not search.pending:
                 return search.decision()
             for fd in ready([conn, *branches.jobs], deadline):
                 if fd is conn:
                     for key, priors, estimates in conn.recv():
-                        steps, state = waiting.pop(key)
+                        result = waiting.pop(key)
+                        state = result.leaf
                         leaf = Node.expand(state.fingerprint, state.legal, priors)
-                        search.complete(key, steps, child=leaf, value=Value(*estimates))
+                        search.complete(key, result.steps, child=leaf, rollout_steps=result.rollout_steps,
+                                        value=result.rollout_value or Value(*estimates))
                     continue
                 item = branches.receive(fd)
                 if item is None:
                     continue
-                key, (steps, outcome, state) = item
-                if outcome:
-                    search.complete(key, steps, outcome=outcome)
+                key, result = item
+                if result.outcome:
+                    search.complete(key, result.steps, outcome=result.outcome)
                 else:
-                    waiting[key] = steps, state
-                    conn.send((key, state.obs, state.legal))
+                    waiting[key] = result
+                    request = (key, result.leaf.obs, result.leaf.legal)
+                    if result.rollout_input is not None:
+                        request += (result.rollout_input,)
+                    conn.send(request)
     finally:
         search.cancel_all()
         branches.cancel()

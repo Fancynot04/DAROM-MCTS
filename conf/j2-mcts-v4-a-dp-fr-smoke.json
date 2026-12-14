@@ -25,6 +25,7 @@
     "searches": 8,
     "microsteps": 120,
     "max_depth": 20,
+    "lc_rollout_macros": 5,
     "c": 0.2,
     "speed_time_scale": 100.0,
     "fail_decay_scale": 20.0,

@@ -308,10 +308,15 @@ class RouteCost:
                             max(0., self.split - station), gap_ratio)
 
 
+def following_acceleration(env):
+    """Quantize the closed-loop following command to the V3 acceleration grid."""
+    reference = reference_acceleration(env)
+    return min(ACCELS, key=lambda candidate: abs(candidate - reference))
+
+
 def following_rollout_action(env, legal, route, config):
     """Follow the current lane unless a safe step is needed to prepare for the exit."""
-    reference = reference_acceleration(env)
-    acceleration = min(ACCELS, key=lambda candidate: abs(candidate - reference))
+    acceleration = following_acceleration(env)
     state = env.control_state(EGO)
     if (not any(action[1] for action in legal) or
             (not state.recovery_ready

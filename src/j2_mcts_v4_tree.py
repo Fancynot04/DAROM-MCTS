@@ -73,6 +73,7 @@ class DrivingContract(Protocol):
 
 
 MAX_DEPTH = 12  # Default for existing V4-A configurations.
+EVALUATION_MICROSTEPS = 1200
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -99,18 +100,23 @@ class SearchConfig(SearchOptions):
     batch_size: int
     wait_ms: float
     max_depth: int = MAX_DEPTH
+    lc_rollout_macros: int = 0
 
     def __post_init__(self):
         super().__post_init__()
         check_c(self.c)
         if type(self.max_depth) is not int or self.max_depth < 1:
             raise ValueError("max_depth must be a positive integer")
+        if type(self.lc_rollout_macros) is not int or self.lc_rollout_macros < 0:
+            raise ValueError("lc_rollout_macros must be a non-negative integer")
         if any(type(x) is not int for x in (self.workers, self.searches, self.microsteps, self.batch_size)):
             raise ValueError("Search counts must be integers")
         if self.workers not in (8, 16, 32):
             raise ValueError("Expected 8/16/32 workers")
         if min(self.searches, self.batch_size) < 1 or self.microsteps < MACRO_STEPS:
             raise ValueError("Invalid search or inference budget")
+        if self.lc_rollout_macros and self.microsteps > EVALUATION_MICROSTEPS:
+            raise ValueError(f"Lane-change rollout budget cannot exceed {EVALUATION_MICROSTEPS} microsteps")
         for x in (self.exploration, self.virtual_loss, self.wait_ms):
             if not isfinite(x) or x < 0:
                 raise ValueError("Search parameters must be finite and non-negative")
@@ -199,10 +205,11 @@ class RootNoise:
 class Ticket:
     actions: tuple[int, ...]
     path: tuple[Edge, ...]
+    lc_rollout_macros: int = 0
 
     @property
     def cost(self):
-        return len(self.path) * MACRO_STEPS
+        return (len(self.path) + self.lc_rollout_macros) * MACRO_STEPS
 
 
 @dataclass
@@ -230,13 +237,16 @@ class Search:
         for key in list(self.pending):
             self.release(key)
 
-    def complete(self, key, steps, *, outcome=None, child=None, value=None):
+    def complete(self, key, steps, *, outcome=None, child=None, value=None, rollout_steps=0):
         """Back up actual edge durations, including a shortened final macro."""
         ticket = self.release(key)
         if not 1 <= len(steps) <= len(ticket.path) or any(s != MACRO_STEPS for s in steps[:-1]):
             raise ValueError("Invalid simulated prefix")
         if not 0 <= steps[-1] <= MACRO_STEPS:
             raise ValueError("Invalid last macro duration")
+        if (type(rollout_steps) is not int or not 0 <= rollout_steps <= ticket.lc_rollout_macros * MACRO_STEPS
+                or (outcome is not None and rollout_steps)):
+            raise ValueError("Invalid rollout duration for reserved path")
         path = ticket.path[:len(steps)]
         last = path[-1]
         if outcome is not None:
@@ -250,6 +260,9 @@ class Search:
             if last.terminal or (last.child and last.child.fingerprint != child.fingerprint):
                 raise RuntimeError("Replayed leaf disagrees with tree")
             last.child = last.child or child
+            # The suffix estimates this leaf. It is neither a tree edge nor a proof.
+            if rollout_steps:
+                value = value.earlier(rollout_steps * DT, self.config.speed_time_scale, self.config.fail_decay_scale)
         for edge, count in reversed(list(zip(path, steps))):
             value = value.earlier(count * DT, self.config.speed_time_scale, self.config.fail_decay_scale)
             edge.n += 1
@@ -266,7 +279,7 @@ class Search:
                 parent.dead_end = True
                 self.dead_end_nodes += 1
                 self.dead_end_max_propagation_depth = max(self.dead_end_max_propagation_depth, depth)
-        self.spent += sum(steps)
+        self.spent += sum(steps) + rollout_steps
         self.completed += 1
         self.depths[len(steps)] += 1
         self.action_depths.setdefault(ticket.actions[0], Counter())[len(steps)] += 1
@@ -278,7 +291,7 @@ class Search:
         available = (cfg.microsteps - self.spent - self.reserved) // MACRO_STEPS
         if self.root.dead_end or available < 1 or self.completed + len(self.pending) >= cfg.searches:
             return None
-        ticket = self._select(self.root, min(available, cfg.max_depth))
+        ticket = self._select(self.root, available)
         if ticket is not None:
             self.pending[key] = ticket
             self.reserved += ticket.cost
@@ -304,7 +317,8 @@ class Search:
                        if not edge.n and not edge.pending and not edge.dead_end)
             first = max(missing, key=score, default=None)
             if first is not None:
-                return Ticket((first,), (node.edges[first],))
+                extra = min(cfg.lc_rollout_macros, remaining - 1) if ACTION_ORDER[first][1] else 0
+                return Ticket((first,), (node.edges[first],), extra)
 
         for i in sorted(node.edges, key=score, reverse=True):
             edge = node.edges[i]
