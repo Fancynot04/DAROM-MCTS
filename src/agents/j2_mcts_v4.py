@@ -1,4 +1,6 @@
-"""Shared V4-A policy and (discounted arrival, failure) value outputs."""
+"""Shared V4-A policy and discounted arrival and failure values."""
+
+import warnings
 
 import torch
 from torch import nn
@@ -19,19 +21,35 @@ class PolicyValue(nn.Module):
         logits = self.policy(hidden).masked_fill(~legal, -torch.inf)
         return logits, self.value(hidden).sigmoid()
 
-    def losses(self, obs, legal, pi, targets):
+    def losses(self, obs, legal, pi, targets, s_weights=None):
         logits, estimates = self(obs, legal)
         # Avoid 0 * -inf for masked actions. Zero-mass rows supply only value labels.
         valid = pi.sum(-1) > 0
         logp = F.log_softmax(logits, -1).masked_fill(~legal, 0.)
         policy = -(pi * logp).sum() / valid.sum().clamp_min(1)
-        success, failure = F.mse_loss(estimates, targets, reduction="none").mean(0).unbind()
-        return policy, success, failure
+        success, failure = F.mse_loss(estimates, targets, reduction="none").unbind(-1)
+        if s_weights is None:
+            return policy, success.mean(), failure.mean()
+        if s_weights.shape != success.shape:
+            raise ValueError("Expected one S weight per sample")
+        # Normalize first so even very small weights have finite gradients.
+        mass = s_weights.sum()
+        weights = s_weights / torch.where(mass > 0, mass, torch.ones_like(mass))
+        return policy, (weights * success).sum(), failure.mean()
 
-def load_model(checkpoint, version, obs_dim):
+
+def load_model(checkpoint, version, obs_dim, *, expected_tau_s=None, expected_fail_decay_scale=None):
     data = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if (data["version"], data["obs_dim"]) != (version, obs_dim):
         raise ValueError("Incompatible observation/outcome contract")
+    speed = data.get("speed_time_scale", data.get("success_tau_s", 250.))
+    if expected_tau_s is not None and speed != expected_tau_s:
+        raise ValueError("Checkpoint speed_time_scale (success_tau_s) differs from the search discount")
+    if expected_fail_decay_scale is not None:
+        if "fail_decay_scale" not in data:
+            warnings.warn("Legacy checkpoint used undiscounted F. Search now discounts F.", stacklevel=2)
+        elif data["fail_decay_scale"] != expected_fail_decay_scale:
+            raise ValueError("Checkpoint fail_decay_scale differs from the search discount")
     model = PolicyValue(obs_dim)
     model.load_state_dict(data["model"])
     return model
@@ -61,7 +79,9 @@ if __name__ == "__main__":
     import sys
     from multiprocessing.connection import Connection
 
-    fd, checkpoint, version, dim, batch_size, wait_ms = sys.argv[1:]
+    fd, checkpoint, version, dim, batch_size, wait_ms, speed, failure = sys.argv[1:]
     torch.set_num_threads(1)
     with Connection(int(fd)) as stream:
-        serve(stream, load_model(checkpoint, version, int(dim)), int(batch_size), float(wait_ms))
+        model = load_model(checkpoint, version, int(dim), expected_tau_s=float(speed),
+                           expected_fail_decay_scale=float(failure))
+        serve(stream, model, int(batch_size), float(wait_ms))

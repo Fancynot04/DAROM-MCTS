@@ -4,7 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from functools import partial
 import gzip
 from importlib import import_module
@@ -29,7 +29,7 @@ from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
 from src.j2_mcts_v4_train import FitConfig, FixedProbes, ReplayWindow, fit
-from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig
+from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig, SearchOptions, check_c
 
 if _affinity is not None:
     restore_affinity(_affinity)
@@ -564,17 +564,19 @@ def run(spec, output):
             if (set(noise) != {"gumbel_scale"} or not isfinite(noise["gumbel_scale"])
                     or noise["gumbel_scale"] < 0):
                 raise ValueError("Score-based iteration requires nonnegative Gumbel scale only")
+        replay_options = {k: spec[k] for k in ("replay_round_decay", "policy_window_rounds") if k in spec}
         if "replay_volume" in spec:
             if "replay_rounds" in spec or fit_config.epochs != 1:
                 raise ValueError("replay_volume requires fit.epochs=1 and no replay_rounds")
-            replay = ReplayWindow(volume=spec["replay_volume"])
+            replay = ReplayWindow(volume=spec["replay_volume"], **replay_options)
         else:
-            replay = ReplayWindow(spec.get("replay_rounds", 10))
+            replay = ReplayWindow(spec.get("replay_rounds", 10), **replay_options)
             spec = dict(spec, replay_rounds=replay.history.maxlen)
         if type(fit_config.seed) is not int or fit_config.seed < 0 or min(seeds) < 0:
             raise ValueError("Training and traffic seeds must be nonnegative integers")
         schedule = training_schedule(seeds, spec["rounds"], spec.get("episodes_per_round"), fit_config.seed)
-        spec = dict(spec, root_noise=noise, seed_schedule=schedule)
+        spec = dict(spec, root_noise=noise, seed_schedule=schedule,
+                    replay_round_decay=replay.replay_round_decay, policy_window_rounds=replay.policy_window_rounds)
         probes = None
         if "probes" in spec:
             probes = FixedProbes(spec["probes"], contract)
@@ -586,14 +588,24 @@ def run(spec, output):
         job.update(root_noise=spec["root_noise"], training_seed=fit_config.seed)
     elif "root_noise" in spec:
         raise ValueError("Root noise is only supported during policy iteration")
+    elif {"replay_round_decay", "policy_window_rounds"} & spec.keys():
+        raise ValueError("replay_round_decay and policy_window_rounds require the iterate stage")
     elif {"visit_temperature", "branch_probability", "replay_rounds", "replay_volume", "episodes_per_round", "validation", "probes"} & spec.keys():
         raise ValueError("Replay, training schedule and validation require policy iteration")
+    search = dict(spec.get("search") or {})
+    if "success_tau_s" in search:
+        if "speed_time_scale" in search:
+            raise ValueError("Specify only one of speed_time_scale and success_tau_s")
+        search["speed_time_scale"] = search.pop("success_tau_s")
+    search.setdefault("c", .2)
     if stage == "expert":
         job["expert"] = spec["expert"]
+        check_c(search["c"])
+        settings = SearchOptions(**{f.name: search[f.name] for f in fields(SearchOptions) if f.name in search})
     else:
-        settings = SearchConfig(**spec["search"])
+        settings = SearchConfig(**search)
         checkpoint = Path(spec["checkpoint"])
-        spec = dict(spec, search=asdict(settings), checkpoint_hash=sha256(checkpoint))
+        spec = dict(spec, checkpoint_hash=sha256(checkpoint))
         job.update(checkpoint=str(checkpoint), parent_hash=spec["checkpoint_hash"], search=asdict(settings))
         if stage == "compare":
             if (type(spec["first_count"]) is not int or not 0 < spec["first_count"] < len(seeds)
@@ -605,6 +617,8 @@ def run(spec, output):
             if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
                 raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
             spec = dict(spec, evaluation_searches=EVALUATION_SEARCHES)
+    spec = dict(spec, search={**search, **asdict(settings)})
+    scales = dict(speed_time_scale=settings.speed_time_scale, fail_decay_scale=settings.fail_decay_scale)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          text=True, capture_output=True)
     output.mkdir(parents=True, exist_ok=False)
@@ -615,7 +629,7 @@ def run(spec, output):
         compare(job, spec, output, index)
     elif stage == "expert":
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
-        fit(paths, output / "initial", contract, fit_config)
+        fit(paths, output / "initial", contract, fit_config, **scales)
     elif stage == "iterate":
         for step, round_seeds in enumerate(schedule, 1):
             folder = output / f"round-{step}"
@@ -624,7 +638,7 @@ def run(spec, output):
             if job["branch_probability"]:
                 paths = paths + collect_branches(job, folder, paths, spec["environments"])
             checkpoint = fit(paths, folder / "update", contract, fit_config,
-                             parent=checkpoint, c=settings.c, replay=replay, probes=probes)
+                             parent=checkpoint, c=settings.c, replay=replay, probes=probes, **scales)
             if dev is not None and step % dev["every"] == 0:
                 evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
                                   contract=job["contract"], checkpoint=str(checkpoint),

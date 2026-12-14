@@ -62,7 +62,8 @@ def inference(checkpoint, config, contract, deadline=None):
     with parent, child:
         args = [sys.executable, "-B", "-m", "src.agents.j2_mcts_v4", str(child.fileno()),
                 str(checkpoint), contract.version, str(contract.obs_dim),
-                str(config.batch_size), str(config.wait_ms)]
+                str(config.batch_size), str(config.wait_ms), str(config.speed_time_scale),
+                str(config.fail_decay_scale)]
         process = subprocess.Popen(args, pass_fds=(child.fileno(),))
         child.close()
         with Connection(parent.detach()) as conn:
@@ -196,6 +197,8 @@ def plan(state, previous, config, branches, deadline=None, root_noise=None, samp
     reused = previous is not None and previous.matches(state.fingerprint, state.legal)
     if reused:
         root = previous
+        if config.reuse_visit_decay < 1:
+            root.decay_visits(config.reuse_visit_decay)
     else:
         branches.model.send((-1, state.obs, state.legal))
         ready([branches.model], deadline)

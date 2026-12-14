@@ -8,6 +8,20 @@ from typing import Protocol
 from src.j2_mcts import ACTION_ORDER, DT, MACRO_STEPS
 from src.j2_mcts_v4b import Halving, improved_policy, scores
 
+DEFAULT_SPEED_TIME_SCALE = 100.
+DEFAULT_FAIL_DECAY_SCALE = 20.
+
+
+def check_c(c):
+    if type(c) not in (int, float) or not isfinite(c) or c < 0:
+        raise ValueError("c must be finite and non-negative")
+
+
+def check_scales(speed_time_scale, fail_decay_scale):
+    for name, seconds in (("speed_time_scale", speed_time_scale), ("fail_decay_scale", fail_decay_scale)):
+        if type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+
 
 @dataclass(frozen=True)
 class Value:
@@ -18,10 +32,12 @@ class Value:
         if not (0 <= self.success <= 1 and 0 <= self.failure <= 1):
             raise ValueError("Invalid S/F prediction")
 
-    def earlier(self, seconds):
+    def earlier(self, seconds, speed_time_scale=DEFAULT_SPEED_TIME_SCALE,
+                fail_decay_scale=DEFAULT_FAIL_DECAY_SCALE):
         if seconds < 0 or not isfinite(seconds):
             raise ValueError("Invalid elapsed simulation time")
-        return Value(self.success * exp(-seconds / 250.), self.failure)
+        return Value(self.success * exp(-seconds / speed_time_scale),
+                     self.failure * exp(-seconds / fail_decay_scale))
 
     def score(self, c):
         return self.success - c * self.failure
@@ -60,12 +76,25 @@ class DrivingContract(Protocol):
 MAX_DEPTH = 12  # Default for existing V4-A configurations.
 
 
+@dataclass(frozen=True, kw_only=True)
+class SearchOptions:
+    """Also accepted without a search budget during expert replay."""
+    speed_time_scale: float = DEFAULT_SPEED_TIME_SCALE
+    fail_decay_scale: float = DEFAULT_FAIL_DECAY_SCALE
+    reuse_visit_decay: float = .3
+
+    def __post_init__(self):
+        check_scales(self.speed_time_scale, self.fail_decay_scale)
+        if type(self.reuse_visit_decay) not in (int, float) or not 0 < self.reuse_visit_decay <= 1:
+            raise ValueError("reuse_visit_decay must be in (0, 1]")
+
+
 @dataclass(frozen=True)
-class SearchConfig:
+class SearchConfig(SearchOptions):
     workers: int
     searches: int
     microsteps: int
-    c: int
+    c: float
     exploration: float
     virtual_loss: float
     batch_size: int
@@ -79,6 +108,8 @@ class SearchConfig:
     policy_target: str = "visits"
 
     def __post_init__(self):
+        super().__post_init__()
+        check_c(self.c)
         if self.root_mode not in ("puct", "score", "halving") or self.policy_target not in ("visits", "completed_q"):
             raise ValueError("Unknown root mode or policy target")
         if self.verify_fraction and self.root_mode != "halving":
@@ -89,10 +120,10 @@ class SearchConfig:
             raise ValueError("Invalid verification fraction")
         if type(self.max_depth) is not int or self.max_depth < 1:
             raise ValueError("max_depth must be a positive integer")
-        if any(type(x) is not int for x in (self.workers, self.c, self.searches, self.microsteps, self.batch_size)):
-            raise ValueError("Search counts and c must be integers")
-        if self.workers not in (8, 16, 32) or self.c not in (0, 1):
-            raise ValueError("Expected 8/16/32 workers and c in {0, 1}")
+        if any(type(x) is not int for x in (self.workers, self.searches, self.microsteps, self.batch_size)):
+            raise ValueError("Search counts must be integers")
+        if self.workers not in (8, 16, 32):
+            raise ValueError("Expected 8/16/32 workers")
         if min(self.searches, self.batch_size) < 1 or self.microsteps < MACRO_STEPS:
             raise ValueError("Invalid search or inference budget")
         for x in (self.exploration, self.virtual_loss, self.wait_ms,
@@ -109,6 +140,8 @@ class Edge:
     pending: int = 0
     child: "Node | None" = None
     terminal: Outcome | None = None
+    sum_s: float = 0.
+    sum_f: float = 0.
 
     @property
     def dead_end(self):
@@ -140,6 +173,27 @@ class Node:
     def matches(self, fingerprint, legal):
         return (self.fingerprint == fingerprint and
                 self.edges.keys() == {i for i, allowed in enumerate(legal) if allowed})
+
+    def decay_visits(self, factor):
+        """Discount a settled subtree once, bottom up. Return total outgoing visits."""
+        total = 0
+        for edge in self.edges.values():
+            if edge.pending:
+                raise RuntimeError("Cannot reuse a tree with pending visits")
+            if not edge.n:
+                continue
+            # Some visits stopped at the child for leaf evaluation. Descents
+            # are a lower bound, especially after rounding many siblings to 1.
+            descents = edge.child.decay_visits(factor) if edge.child else 0
+            n = max(1, round(edge.n * factor), descents)
+            if n != edge.n:
+                ratio = n / edge.n
+                edge.sum_s *= ratio
+                edge.sum_f *= ratio
+                edge.w *= ratio
+                edge.n = n
+            total += n
+        return total
 
 
 @dataclass(frozen=True)
@@ -222,8 +276,10 @@ class Search:
             child.value = value
             last.child = last.child or child
         for edge, count in reversed(list(zip(path, steps))):
-            value = value.earlier(count * DT)
+            value = value.earlier(count * DT, self.config.speed_time_scale, self.config.fail_decay_scale)
             edge.n += 1
+            edge.sum_s += value.success
+            edge.sum_f += value.failure
             edge.w += value.score(self.config.c)
         # Proofs are independent of Q. Release this ticket before checking
         # siblings so that outstanding simulations cannot close a node.
