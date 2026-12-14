@@ -63,20 +63,20 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 
 #### 全历史实验配置（V4-A-DP-FR）
 
-在 `iterate` 配置中合并以下字段，同时提供初始权重、交通归档和包含 200 个不同训练种子的 `seeds`。示例开发种子须在实际索引中存在。可在 `validation` 中另指定 `traffic` 和 `traffic_index`。
+实验 `734a34` 使用提交 `59f0facf0355416013f650675952456bc62a1e06`。以下配置保留原始参数与种子，仅将机器相关路径改为相对工作目录的路径。
 
-```json
-{
-  "rounds": 60, "episodes_per_round": 10, "environments": 2,
-  "replay_volume": 10,
-  "fit": {"optimizer": "Adam", "lr": 0.0003, "batch_size": 256, "epochs": 1,
-          "weights": [1, 1, 1], "seed": 42},
-  "root_noise": {"epsilon": 0.15, "alpha": 0.3},
-  "search": {"workers": 16, "searches": 128, "microsteps": 1200, "max_depth": 20,
-             "c": 1, "exploration": 1.5, "virtual_loss": 1, "batch_size": 8, "wait_ms": 1},
-  "validation": {"every": 5, "seeds": [46401, 46402, 46403, 46404, 46405,
-                                      46406, 46407, 46408, 46409, 46410]}
-}
+| 配置 | 用途与输入 |
+| --- | --- |
+| [冒烟](conf/j2-mcts-v4-a-dp-fr-smoke.json) | 两轮各 1 回合，第 2 轮验证 1 回合。独立输出，不用于正式初始化。 |
+| [训练](conf/j2-mcts-v4-a-dp-fr-train.json) | 从 `inputs/initial.pt` 开始，60 轮 × 10 回合，训练种子 46101–46300。每 5 轮验证 46401–46410。 |
+| [评估](conf/j2-mcts-v4-a-dp-fr-eval.json) | 读取 `outputs/train-c1/round-60/update/model.pt`，对 22001–22050 运行三档搜索，并与 `inputs/Native` 配对。 |
+
+在远程仓库根目录运行。先将配置中的路径指向已准备的 SUMO 1.18.0 可执行文件、权重和数据。冒烟和训练共用 `inputs/traffic`、`inputs/medium-index.json` 和固定诊断集 `inputs/observations.json`。评估使用独立归档 `inputs/evaluation` 及其中的 `input-index.json`。这些外部输入不随配置发布。每次使用新的输出目录，若更改训练输出目录，需同步修改评估的 `checkpoint`。
+
+```bash
+python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-smoke.json --output outputs/smoke
+python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-train.json --output outputs/train-c1
+python -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-dp-fr-eval.json --output outputs/eval-c1
 ```
 
 `episodes_per_round` 须整除种子池大小。每遍用 `fit.seed` 初始化的同一随机流重新打乱，示例的 60 轮恰好遍历 3 次。省略该字段时每轮沿用原始种子列表。`manifest.json` 中的 `spec.seed_schedule` 记录实际轮次顺序。

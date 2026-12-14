@@ -1,0 +1,45 @@
+{
+  "binary": "inputs/sumo",
+  "checkpoint": "inputs/initial.pt",
+  "contract": "src.j2_mcts_v4_contract",
+  "environments": 1,
+  "fit": {
+    "optimizer": "Adam",
+    "lr": 0.0003,
+    "batch_size": 256,
+    "epochs": 1,
+    "weights": [
+      1,
+      1,
+      1
+    ],
+    "seed": 42
+  },
+  "root_noise": {
+    "epsilon": 0.15,
+    "alpha": 0.3
+  },
+  "rounds": 2,
+  "search": {
+    "workers": 16,
+    "searches": 8,
+    "microsteps": 120,
+    "max_depth": 20,
+    "c": 1,
+    "exploration": 1.5,
+    "virtual_loss": 1,
+    "batch_size": 8,
+    "wait_ms": 1
+  },
+  "seeds": [46131, 46132],
+  "stage": "iterate",
+  "traffic": "inputs/traffic",
+  "traffic_index": "inputs/medium-index.json",
+  "episodes_per_round": 1,
+  "replay_volume": 10,
+  "validation": {
+    "every": 2,
+    "seeds": [46401]
+  },
+  "probes": "inputs/observations.json"
+}
