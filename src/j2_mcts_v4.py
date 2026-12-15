@@ -351,11 +351,52 @@ def development_config(spec):
                 traffic_index=str(path), input_hash=sha256(path)), index
 
 
-def run(spec, output):
+def write_manifest(output, spec, contract, input_hash):
+    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+                         text=True, capture_output=True)
+    output.mkdir(parents=True, exist_ok=False)
+    atomic_json(output / "manifest.json", dict(spec=spec, version=contract.version,
+                obs_dim=contract.obs_dim, input_hash=input_hash, source_commit=git.stdout.strip() or None,
+                source_hashes=evaluation_fingerprint(), actions=ACTION_ORDER))
+
+
+def fit_archive(spec, output, contract, prepare_only):
+    """Refit only from verified V3-B replay records, never from a historical model."""
+    archive = Path(spec["expert_archive"])
+    meta = json.loads((archive / "manifest.json").read_text())
+    seeds = spec["seeds"]
+    if (spec["stage"] != "expert" or "checkpoint" in spec or "expert" in spec
+            or meta["spec"]["stage"] != "expert" or meta["spec"]["seeds"] != seeds
+            or not seeds or len(set(seeds)) != len(seeds) or set(seeds).intersection(FORMAL_SEEDS)
+            or (meta["version"], meta["obs_dim"]) != (contract.version, contract.obs_dim)
+            or meta["actions"] != [list(a) for a in ACTION_ORDER]):
+        raise ValueError("Incompatible expert archive or configuration")
+    config = FitConfig(**spec["fit"])
+    search = dict(spec["search"])
+    check_c(search.pop("c"))
+    settings = SearchOptions(**search)
+    folders = [archive / "expert" / str(seed) for seed in seeds]
+    hashes = {}
+    for seed, folder in zip(seeds, folders):
+        if json.loads((folder / "summary.json").read_text())["seed"] != seed:
+            raise ValueError("Expert archive seed mismatch")
+        for name in ("summary.json", "decisions.jsonl"):
+            hashes[f"{seed}/{name}"] = sha256(folder / name)
+    spec = dict(spec, search={**spec["search"], **asdict(settings)}, fit=asdict(config),
+                archive_manifest_hash=sha256(archive / "manifest.json"), archive_hashes=hashes)
+    write_manifest(output, spec, contract, meta["input_hash"])
+    if not prepare_only:
+        fit(folders, output / "initial", contract, config, speed_time_scale=settings.speed_time_scale,
+            fail_decay_scale=settings.fail_decay_scale)
+
+
+def run(spec, output, *, prepare_only=False):
     stage = spec["stage"]
     if stage not in ("expert", "iterate", "evaluate"):
         raise ValueError("Unknown V4-A stage")
     contract = contract_for(spec["contract"])
+    if "expert_archive" in spec:
+        return fit_archive(spec, output, contract, prepare_only)
     index_file = Path(spec["traffic_index"])
     index = json.loads(index_file.read_text())
     seeds = spec["seeds"]
@@ -371,6 +412,8 @@ def run(spec, output):
     job = dict(stage=stage, traffic=spec["traffic"], binary=spec["binary"],
                contract=spec["contract"], wall_seconds=spec.get("wall_seconds"))
     fit_config = FitConfig(**spec["fit"]) if stage != "evaluate" else None
+    if fit_config is not None:
+        spec = dict(spec, fit=asdict(fit_config))
     if stage == "iterate":
         noise = RootNoise(**spec.get("root_noise", {}))
         replay_options = {k: spec[k] for k in ("replay_round_decay", "policy_window_rounds") if k in spec}
@@ -415,18 +458,18 @@ def run(spec, output):
         settings = SearchConfig(**search)
         checkpoint = Path(spec["checkpoint"])
         job.update(checkpoint=str(checkpoint), parent_hash=sha256(checkpoint), search=asdict(settings))
+        if spec.get("checkpoint_hash", job["parent_hash"]) != job["parent_hash"]:
+            raise ValueError("Initial checkpoint_hash mismatch")
+        spec = dict(spec, checkpoint_hash=job["parent_hash"])
         if stage == "evaluate":
             if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
                 raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
             spec = dict(spec, evaluation_searches=EVALUATION_SEARCHES)
     spec = dict(spec, search={**search, **asdict(settings)})
     scales = dict(speed_time_scale=settings.speed_time_scale, fail_decay_scale=settings.fail_decay_scale)
-    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
-                         text=True, capture_output=True)
-    output.mkdir(parents=True, exist_ok=False)
-    atomic_json(output / "manifest.json", dict(spec=spec, version=contract.version,
-                obs_dim=contract.obs_dim, input_hash=sha256(index_file), source_commit=git.stdout.strip() or None,
-                source_hashes=evaluation_fingerprint(), actions=ACTION_ORDER))
+    write_manifest(output, spec, contract, sha256(index_file))
+    if prepare_only:
+        return
     if stage == "expert":
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
         fit(paths, output / "initial", contract, fit_config, **scales)
@@ -437,6 +480,8 @@ def run(spec, output):
             paths = collect(job, folder, round_seeds, index, spec["environments"])
             checkpoint = fit(paths, folder / "update", contract, fit_config,
                              parent=checkpoint, c=settings.c, replay=replay, probes=probes, **scales)
+            if spec.get("save_replay"):
+                replay.save(folder / "update" / "replay.pt", sha256(checkpoint))
             if dev is not None and step % dev["every"] == 0:
                 evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
                                   contract=job["contract"], checkpoint=str(checkpoint),
@@ -455,6 +500,7 @@ def main():
     choices.add_argument("--config", type=Path, help="V4-A JSON specification")
     choices.add_argument("--episode", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="New directory for run artifacts")
+    parser.add_argument("--prepare-only", action="store_true", help="Write the manifest without running episodes or fits")
     parser.add_argument("--replay-backend", choices=["fork"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.episode:
@@ -464,7 +510,7 @@ def main():
     else:
         if args.output is None:
             parser.error("Specify a new --output directory")
-        run(json.loads(args.config.read_text()), args.output)
+        run(json.loads(args.config.read_text()), args.output, prepare_only=args.prepare_only)
 
 
 if __name__ == "__main__":

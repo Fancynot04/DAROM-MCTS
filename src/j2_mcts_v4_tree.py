@@ -18,6 +18,8 @@ def check_c(c):
 
 def check_scales(speed_time_scale, fail_decay_scale):
     for name, seconds in (("speed_time_scale", speed_time_scale), ("fail_decay_scale", fail_decay_scale)):
+        if name == "fail_decay_scale" and seconds is None:
+            continue
         if type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0:
             raise ValueError(f"{name} must be finite and positive")
 
@@ -36,7 +38,7 @@ class Value:
         if seconds < 0 or not isfinite(seconds):
             raise ValueError("Invalid elapsed simulation time")
         return Value(self.success * exp(-seconds / speed_time_scale),
-                     self.failure * exp(-seconds / fail_decay_scale))
+                     self.failure if fail_decay_scale is None else self.failure * exp(-seconds / fail_decay_scale))
 
     def score(self, c):
         return self.success - c * self.failure
@@ -80,7 +82,7 @@ EVALUATION_MICROSTEPS = 1200
 class SearchOptions:
     """Also accepted without a search budget during expert replay."""
     speed_time_scale: float = DEFAULT_SPEED_TIME_SCALE
-    fail_decay_scale: float = DEFAULT_FAIL_DECAY_SCALE
+    fail_decay_scale: float | None = DEFAULT_FAIL_DECAY_SCALE
     reuse_visit_decay: float = .3
 
     def __post_init__(self):
@@ -220,6 +222,7 @@ class Search:
     pending: dict[int, Ticket] = field(default_factory=dict)
     depths: Counter = field(default_factory=Counter)
     action_depths: dict[int, Counter] = field(default_factory=dict)
+    lc_rollout_steps: Counter = field(default_factory=Counter)
     spent: int = 0
     completed: int = 0
     reserved: int = 0
@@ -262,6 +265,7 @@ class Search:
             last.child = last.child or child
             # The suffix estimates this leaf. It is neither a tree edge nor a proof.
             if rollout_steps:
+                self.lc_rollout_steps[rollout_steps] += 1
                 value = value.earlier(rollout_steps * DT, self.config.speed_time_scale, self.config.fail_decay_scale)
         for edge, count in reversed(list(zip(path, steps))):
             value = value.earlier(count * DT, self.config.speed_time_scale, self.config.fail_decay_scale)
@@ -341,6 +345,7 @@ class Search:
         visits = [valid[i].n if i in valid else 0 for i in range(len(ACTION_ORDER))]
         selected = max(valid, key=lambda i: (valid[i].n, valid[i].q, -i), default=None)
         return dict(action=selected, pi=[n / total for n in visits] if total else None,
+                    lc_rollout_steps=dict(self.lc_rollout_steps),
                     visits=visits, completed=self.completed, microsteps=self.spent,
                     dead_end=self.root.dead_end, dead_end_nodes=self.dead_end_nodes,
                     dead_end_max_propagation_depth=self.dead_end_max_propagation_depth,

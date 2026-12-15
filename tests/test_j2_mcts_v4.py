@@ -26,6 +26,8 @@ def test_search_parameters_and_discount_defaults():
     assert replace(cfg, reuse_visit_decay=1).reuse_visit_decay == 1
     for field in ("c", "speed_time_scale", "fail_decay_scale", "reuse_visit_decay"):
         invalid = [-1, float("inf"), float("nan"), True, "0.2", None]
+        if field == "fail_decay_scale":
+            invalid.remove(None)
         if field != "c":
             invalid.append(0)
         if field == "reuse_visit_decay":
@@ -100,11 +102,12 @@ def test_failure_weights_follow_remaining_time(tmp_path, stage, reason):
     times = (0., 60., 79.5)
     (tmp_path / "decisions.jsonl").write_text(
         "".join(json.dumps(dict(row, elapsed_s=t)) + "\n" for t in times))
-    for kwargs in ({}, {"fail_decay_scale": 12.}):
+    for kwargs in ({}, {"fail_decay_scale": 12.}, {"fail_decay_scale": None}):
         samples = list(examples(tmp_path, contract, stage, parent, c, **kwargs))
         assert len(samples) == len(times)
         for t, (_, _, pi, target, weight) in zip(times, samples):
-            decay = exp(-(80 - t) / kwargs.get("fail_decay_scale", 20.))
+            tau = kwargs.get("fail_decay_scale", 20.)
+            decay = 1. if tau is None else exp(-(80 - t) / tau)
             assert target == pytest.approx((0., decay))
             assert weight == pytest.approx(decay)
             assert pi == row["pi"]
@@ -1411,3 +1414,111 @@ def test_dead_end_value_only_final_state(tmp_path, monkeypatch, prefix):
     if prefix:
         assert samples[0][3] == pytest.approx((0., exp(-.5/20)))
         assert samples[0][4] == pytest.approx(exp(-.5/20))
+
+
+def test_lc5_250_recipe_and_no_failure_discount():
+    import json
+    from pathlib import Path
+    from src.j2_mcts_v4_train import FitConfig
+
+    conf = Path(__file__).resolve().parents[1] / "conf"
+    expert, train = [json.loads((conf / f"j2-mcts-v4-a-lc5-250-{stage}.json").read_text())
+                     for stage in ("expert", "train")]
+    for spec in (expert, train):
+        assert FitConfig(**spec["fit"]).obs198_dropout == .5
+        assert spec["search"]["fail_decay_scale"] is None
+        assert (spec["search"]["speed_time_scale"], spec["search"]["c"]) == (250, .5)
+    assert "checkpoint" not in expert and expert["seeds"] == list(range(48101, 48151))
+    assert train["seeds"] == list(range(46101, 46301))
+    assert train["validation"] == dict(every=5, seeds=list(range(46401, 46411)))
+    assert (train["rounds"], train["episodes_per_round"], train["save_replay"]) == (30, 10, True)
+    cfg = SearchConfig(**train["search"])
+    assert (cfg.lc_rollout_macros, cfg.reuse_visit_decay, cfg.searches, cfg.microsteps, cfg.max_depth) == (
+        5, .3, 128, 1200, 20)
+    search = Search(node(3), cfg)
+    for i in range(3):
+        assert search.reserve(i).actions == (i,)
+    for i, count, leaf in ((1, 25, Value(.8, .3)), (2, 7, Value(0., 1.))):
+        search.complete(i, [5], child=node(), value=leaf, rollout_steps=count)
+        edge = search.root.edges[i]
+        assert edge.sum_f == leaf.failure and not edge.dead_end
+        assert edge.q == pytest.approx(leaf.success * exp(-(.5 + count * .1)/250) - .5 * leaf.failure)
+    assert search.decision()["lc_rollout_steps"] == {25: 1, 7: 1}
+
+
+def test_obs198_training_only_does_not_modify_input_or_probes(tmp_path):
+    import json
+    from src.agents.j2_mcts_v4 import PolicyValue
+    from src.j2_mcts_v4_contract import contract
+    from src.j2_mcts_v4_train import FitConfig, FixedProbes
+
+    config = FitConfig("Adam", .001, 1, 256, (1, 1, 1), 42)
+    for bad in (-.1, 1.01, True, None, float("nan")):
+        with pytest.raises(ValueError, match="obs198_dropout"):
+            replace(config, obs198_dropout=bad)
+    model = PolicyValue(204)
+    model.obs198_dropout = .5
+    model.mask_rng = torch.Generator().manual_seed(123)
+    obs = torch.ones(512, 204)
+    legal = torch.ones(512, 15, dtype=torch.bool)
+    inputs = []
+    model.shared.register_forward_pre_hook(lambda _, args: inputs.append(args[0].clone()))
+    model(obs, legal)
+    ref = obs.clone()
+    ref[torch.rand(512, generator=torch.Generator().manual_seed(123)) < .5, 198] = 0
+    assert torch.equal(inputs[0], ref) and obs.eq(1).all()
+    assert 0 < model.masked_rows < 512
+    state = model.mask_rng.get_state()
+    path = tmp_path / "probe.json"
+    row = dict(seed=1, obs=obs[0].tolist(), legal=legal[0].tolist(), failed=True, lead_s=1.)
+    path.write_text(json.dumps(dict(version=contract.version, states=[row])))
+    FixedProbes(path, contract).measure(model)
+    assert model.training and torch.equal(inputs[-1], obs[:1])
+    model.eval()(obs, legal)
+    assert torch.equal(state, model.mask_rng.get_state()) and torch.equal(inputs[-1], obs)
+
+
+def test_archived_expert_then_iterate_with_raw_replay_and_undiscounted_inference(tmp_path):
+    import json
+    from src import j2_mcts_v4 as entry
+    from src.agents.j2_mcts_v4 import load_model
+    from src.j2_mcts_v4_contract import contract
+
+    cfg = entry.FitConfig("SGD", .001, 1, 64, (1, 1, 1), 42, .5)
+    archive = tmp_path / "archive"
+    folder = archive / "expert" / "1"
+    folder.mkdir(parents=True)
+    version = contract.version
+    entry.atomic_json(archive / "manifest.json", dict(spec=dict(stage="expert", seeds=[1]), version=version,
+                      obs_dim=204, actions=entry.ACTION_ORDER, input_hash="test"))
+    summary = dict(seed=1, stage="expert", version=version, c=None, parent_hash=None, duration_s=32.,
+                   outcome=dict(reason="Collision", arrived=False, hard=True))
+    entry.atomic_json(folder / "summary.json", summary)
+    row = dict(applied=True, action=0, verified=True, pi=[1.] + [0.]*14, obs=[1.]*204, legal=[True]*15)
+    raw = "".join(json.dumps(dict(row, elapsed_s=i*.5)) + "\n" for i in range(64))
+    (folder / "decisions.jsonl").write_text(raw)
+    scales = dict(speed_time_scale=250, fail_decay_scale=None)
+    spec = dict(stage="expert", contract="src.j2_mcts_v4_contract", fit=vars(cfg), seeds=[1],
+                expert_archive=str(archive), search=dict(c=.5, **scales))
+    entry.run(spec, tmp_path / "warm")
+    initial = tmp_path / "warm/initial/model.pt"
+    assert json.loads((tmp_path / "warm/manifest.json").read_text())["spec"]["fit"]["obs198_dropout"] == .5
+    assert (folder / "decisions.jsonl").read_text() == raw
+    with pytest.raises(ValueError, match="fail_decay_scale"):
+        load_model(initial, version, 204, expected_fail_decay_scale=20)
+    with entry.inference(initial, replace(tree(c=.5).config, **scales), contract) as conn:
+        conn.send((1, row["obs"], row["legal"]))
+        assert conn.recv()[0][0] == 1
+    replay = entry.ReplayWindow(volume=10)
+    entry.atomic_json(tmp_path / "summary.json", dict(summary, stage="collect", c=.5,
+                                                     parent_hash=entry.sha256(initial)))
+    (tmp_path / "decisions.jsonl").write_text(raw)
+    ckpt = entry.fit([tmp_path], tmp_path / "update", contract, cfg, parent=initial, c=.5, replay=replay, **scales)
+    for step, path in enumerate((initial, ckpt)):
+        log = json.loads((path.parent / "training.json").read_text())
+        assert log["mask_seed"] == cfg.dropout_seed + step and 0 < log["masked_rows"] < 64
+        assert log["model_hash"] == entry.sha256(path)
+    replay.save(tmp_path / "replay.pt", entry.sha256(ckpt))
+    state = torch.load(tmp_path / "replay.pt", weights_only=True)
+    assert state["history"][0][0].eq(1).all() and state["history"][0][4].eq(1).all()
+    assert state["objective"] == (version, .5, 250, None)

@@ -46,9 +46,18 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 
 父进程结算每次推演后照常更新访问数和 Q。若某个动作直接导致硬失败，或其后继节点已确认无解，则后续 PUCT 和最终选取均跳过该动作。仅当节点的合法动作集合非空且每个动作均已确认失败时，才标记该节点无解并向上递推。未探索或在途动作、网络估值、深度和预算上限均不能作为证明。该判断仅适用于当前仿真快照和离散动作集合，依赖可重复的状态转移。
 
-π 只按剩余动作的访问数归一化，`root_stats` 保留各动作的访问数和 Q，包括已排除的动作。根节点确认无解时，整条轨迹按失败处理，终局步的 S=0、F=1、S 权重为 1，之前各步按距终局的秒数衰减。终局步的 π 记为 null，训练时以零向量跳过该行策略损失。若未证明无解且没有有效访问，仍按 `no_valid_action` 中断，整回合不生成标签。
+π 只按剩余动作的访问数归一化，`root_stats` 保留各动作的访问数和 Q，包括已排除的动作。根节点确认无解时，整条轨迹按失败处理，终局步的 S=0、F=1、S 权重为 1，之前各步按配置折扣，关闭失败衰减时同为 (0, 1)，S 权重为 1。终局步的 π 记为 null，训练时以零向量跳过该行策略损失。若未证明无解且没有有效访问，仍按 `no_valid_action` 中断，整回合不生成标签。
 
 每次决策记录根节点标志 `dead_end`、本次新增无解节点数 `dead_end_nodes`、单次最多连续标记层数 `dead_end_max_propagation_depth`、被排除的根动作数 `dead_end_root_actions` 及其累计访问数 `dead_end_removed_visits`。确认根无解时若搜索次数和微步预算仍足够再尝试一个宏步，`dead_end_early_stop` 为真。汇总结果用 `dead_end_episodes` 单列回合数，碰撞仍按实际轨迹统计。
+
+### LC5 250 秒融合验证
+
+[离线示范配置](conf/j2-mcts-v4-a-lc5-250-expert.json) 和 [30 轮配置](conf/j2-mcts-v4-a-lc5-250-train.json) 均设定成功尺度 250 秒、失败尺度 null 和 c=0.5。此时下文公式中的所有失败折扣因子均为 1。换道首步后额外推演最多 2.5 秒，按实际额外时长和首步时长依次折扣 S。每个决策的 `lc_rollout_steps` 记录本次完成的额外微步数及各自次数。
+
+1. 将原始 V3-B 示范回放归档放在 `inputs/expert`，保留 `manifest.json` 和 `expert/<seed>/{summary.json,decisions.jsonl}`。用 `python -B -m src.j2_mcts_v4 --config conf/j2-mcts-v4-a-lc5-250-expert.json --output outputs/expert` 按原顺序离线重拟合。该路径不加载任何旧权重。专家标签不依赖 c，专家检查点的 c 和 parent_hash 均为空。
+2. 验货后，将新生成的 `outputs/expert/initial/model.pt` 作为 `inputs/initial.pt`，可用顶层 `checkpoint_hash` 锁定 SHA-256。沿用下文训练输入，通过 `--config conf/j2-mcts-v4-a-lc5-250-train.json --output outputs/lc5-250` 运行。附加 `--prepare-only` 仅在新目录写出清单。每轮保留权重及 `save_replay=true` 导出的 `update/replay.pt`（原始张量、来源、目标、轮次、抽样参数和模型哈希）。R30 开发验证后停止，无正式评估。
+
+`fit.obs198_dropout` 默认 0。本组在两阶段均为 0.5，每次训练前向按样本独立将第 199 维实际加速度置零，其余值原样保留。随机流独立于洗牌及模型初始化，种子为 `fit.dropout_seed`（默认 20261215）加轮号，专家轮号为 0。配置写入 manifest，实际种子和遮蔽行数写入 training.json。原始 204 维输入、回放、推理与固定探针不受影响。
 
 ### 搜索与训练
 
@@ -97,7 +106,7 @@ J2 在每个微步判定任务结果。主车首次搜索前及主车和分支�
 
 #### 全历史实验配置（V4-A-DP-FR）
 
-当前冒烟、训练和评估模板均为第三组，设为 `c=0.2`、`search.lc_rollout_macros=5`。对照组可将后者设为 0 或省略该字段。冒烟与训练均使用 `replay_volume=10`、`replay_round_decay=0.9`、`policy_window_rounds=10`。请使用与当前时间尺度匹配的初始权重（成功 100 秒、失败 20 秒）。
+原有 dp-fr 冒烟、训练和评估模板均为第三组，设为 `c=0.2`、`search.lc_rollout_macros=5`。对照组可将后者设为 0 或省略该字段。冒烟与训练均使用 `replay_volume=10`、`replay_round_decay=0.9`、`policy_window_rounds=10`。请使用与当前时间尺度匹配的初始权重（成功 100 秒、失败 20 秒）。
 
 复现历史实验 `734a34` 时，使用源码提交 `59f0facf0355416013f650675952456bc62a1e06` 和提交 `f668772` 中的原始配置模板。该实验使用 `c=1`、250 秒成功尺度、无衰减 F 和全历史均匀抽样。
 
@@ -167,7 +176,7 @@ python -B -m src.j2_mcts_v4 --config /path/to/run.json --output /path/to/new-out
 | --- | ---: | --- |
 | `c` | 0.2 | 有限非负数，可取小数。控制 Q 中 F 的扣分系数。 |
 | `speed_time_scale` | 100.0 | 有限正数，单位秒。控制成功目标和 S 回传。 |
-| `fail_decay_scale` | 20.0 | 有限正数，单位秒。控制失败目标、失败样本的 S 权重和 F 回传。 |
+| `fail_decay_scale` | 20.0 | 有限正数（秒）或 null。null 表示所有失败状态的 S=0、F=1、S 权重为 1，树边及换道短推演均不折扣 F。 |
 | `reuse_visit_decay` | 0.3 | 范围 (0, 1]，取 1 保留全部继承访问。 |
 
 配置兼容旧字段 `search.success_tau_s`，与 `speed_time_scale` 只能填一个。训练记录和检查点保存两个时间尺度。加载时检查尺度是否一致。旧检查点缺少成功尺度时按 250 秒读取，缺少失败尺度时提示旧 F 未折扣。建议用同一组新尺度从 `expert` 生成初始模型，再迭代和评估。不同 c 或时间尺度的经验不能混入同一回放池。

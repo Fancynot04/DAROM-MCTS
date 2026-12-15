@@ -104,3 +104,5 @@
 !/src/j2_mcts_v4_train.py
 !/src/j2_mcts_v4.py
 !/tests/test_j2_mcts_v4.py
+!/conf/j2-mcts-v4-a-lc5-250-expert.json
+!/conf/j2-mcts-v4-a-lc5-250-train.json

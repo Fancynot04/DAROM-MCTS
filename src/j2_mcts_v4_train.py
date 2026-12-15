@@ -24,8 +24,14 @@ class FitConfig:
     batch_size: int
     weights: tuple[float, float, float]
     seed: int
+    obs198_dropout: float = 0.
+    dropout_seed: int = 20261215
 
     def __post_init__(self):
+        if type(self.obs198_dropout) not in (int, float) or not 0 <= self.obs198_dropout <= 1:
+            raise ValueError("obs198_dropout must be in [0, 1]")
+        if type(self.dropout_seed) is not int or not 0 <= self.dropout_seed < 2**63:
+            raise ValueError("Invalid dropout_seed")
         if self.optimizer not in ("Adam", "SGD"):
             raise ValueError("Select Adam or SGD")
         if (self.epochs < 1 or self.batch_size < 1 or len(self.weights) != 3
@@ -111,7 +117,11 @@ class FixedProbes:
 
     @torch.no_grad()
     def measure(self, model):
-        logits, values = model(self.obs, self.legal)
+        training = model.training
+        try:
+            logits, values = model.eval()(self.obs, self.legal)
+        finally:
+            model.train(training)
         logp = logits.log_softmax(-1).masked_fill(~self.legal, 0.)
         policy = logits.softmax(-1)
         kl = None
@@ -185,6 +195,13 @@ class ReplayWindow:
             return tensors
         return [torch.cat(column) for column in zip(*self.history)]
 
+    def save(self, path, model_hash):
+        # Sampling and feature masks are seeded per round. No live optimizer spans two rounds.
+        data = dict(history=list(self.history), sources=list(self.sources), objective=self.objective,
+                    step=self.step, volume=self.volume, rounds=self.history.maxlen, model_hash=model_hash,
+                    replay_round_decay=self.replay_round_decay, policy_window_rounds=self.policy_window_rounds)
+        atomic_write(path, lambda f: torch.save(data, f))
+
     def policy_start(self):
         """Pool rows are in collection order, even after sliding-window eviction."""
         if self.policy_window_rounds is None:
@@ -254,6 +271,13 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
     model = (PolicyValue(contract.obs_dim) if parent is None
              else load_model(parent, contract.version, contract.obs_dim, expected_tau_s=speed_time_scale,
                              expected_fail_decay_scale=fail_decay_scale))
+    if config.obs198_dropout:
+        if (contract.version, contract.obs_dim) != ("j2_mcts_v4_live_204_v1", 204):
+            raise ValueError("obs198_dropout requires the live 204 observation contract")
+        model.obs198_dropout = config.obs198_dropout
+        step = replay.step + 1 if replay is not None else int(parent is not None)
+        model.mask_rng = torch.Generator().manual_seed(config.dropout_seed + step)
+    model.train()
     initial = probes.measure(model) if probes is not None and probes.previous is None else None
     tensors = [torch.tensor(rows, dtype=dtype) for rows, dtype in
                zip(zip(*samples), (torch.float32, torch.bool, torch.float32, torch.float32, torch.float32))]
@@ -314,11 +338,14 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
     checkpoint = output / "model.pt"
     data = dict(version=contract.version, obs_dim=contract.obs_dim, model=model.state_dict(),
                 c=c, parent_hash=parent_hash, **scales)
+    if config.obs198_dropout:
+        data.update(obs198_dropout=config.obs198_dropout, mask_seed=model.mask_rng.initial_seed())
     atomic_write(checkpoint, lambda f: torch.save(data, f))
     if probes is not None:
         atomic_json(output / "probes.json", dict(initial=initial, current=probes.measure(model)))
     atomic_json(output / "training.json", dict(stage=stage, c=c, parent_hash=parent_hash,
                 config=asdict(config), **scales, samples=len(samples), policy_samples=policy_samples,
-                replay=sampling or None,
+                replay=sampling or None, masked_rows=model.masked_rows,
+                mask_seed=model.mask_rng.initial_seed() if model.mask_rng is not None else None,
                 losses_policy_S_F=losses, model_hash=sha256(checkpoint)))
     return checkpoint
