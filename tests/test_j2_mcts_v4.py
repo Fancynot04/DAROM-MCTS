@@ -1,3 +1,4 @@
+from dataclasses import replace
 from math import exp
 
 import pytest
@@ -215,7 +216,7 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path, mode):
     import os
     from types import SimpleNamespace
     from src.agents.j2_mcts_v4 import PolicyValue
-    from src.j2_mcts_v4_runtime import State, inference, plan
+    from src.j2_mcts_v4_runtime import Simulation, State, inference, plan
 
     class FakeBranches:
         def __init__(self, conn):
@@ -223,19 +224,21 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path, mode):
             self.jobs = {}
             self.started = self.reaped = self.peak_inflight = 0
 
-        def dispatch(self, key, actions):
+        def dispatch(self, key, actions, macros):
             r, w = os.pipe()
             os.close(w)
-            self.jobs[r] = key, actions
+            self.jobs[r] = key, actions, macros
             self.started += 1
             self.peak_inflight = max(self.peak_inflight, len(self.jobs))
 
         def receive(self, fd):
             # Return the newest pending path first to exercise ticket matching.
             fd = next(reversed(self.jobs))
-            key, actions = self.jobs.pop(fd)
+            key, actions, macros = self.jobs.pop(fd)
             os.close(fd)
-            return key, ([5]*len(actions), None, State(str(actions), (1., 0.), (True,)*15))
+            leaf = State(str(actions), (1., 0.), (True,)*15)
+            endpoint = ((0., 1.), (True,) + (False,)*14) if macros else None
+            return key, Simulation([5]*len(actions), leaf=leaf, rollout_steps=5*macros, rollout_input=endpoint)
 
         def cancel(self):
             for fd in self.jobs:
@@ -248,13 +251,15 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path, mode):
     config = tree(steps=120, searches=32).config
     if mode == "halving":
         config = replace(config, root_mode=mode, verify_fraction=.4, microsteps=1200,
-                         searches=128, q_shrinkage=4., policy_target="completed_q")
+                         searches=128, q_shrinkage=4., policy_target="completed_q", lc_rollout_macros=5)
     with inference(path, config, contract) as conn:
         branches = FakeBranches(conn)
         row, child = plan(State("root", (1., 0.), (True,)*15), None, config, branches)
     assert row["completed"] == row["forks"] == sum(row["visits"])
     assert 0 < row["microsteps"] <= config.microsteps and row["peak_inflight"] <= config.workers
     if mode == "halving":
+        assert row["lc_rollouts"] == 10
+        assert row["microsteps"] == 250 + sum(5*d*n for d, n in row["depths"].items())
         assert row["phases"][-1]["verify"] and child.value is not None
         assert sum(row["pi"]) == pytest.approx(1.)
     assert not branches.jobs and child is not None
@@ -663,7 +668,8 @@ def test_branch_exit_is_terminal_on_the_causing_edge(monkeypatch):
     monkeypatch.setattr(runtime, "legal_actions", lambda _: runtime.ACTION_ORDER)
     monkeypatch.setattr(runtime, "advance_macro", advance)
     monkeypatch.setattr(runtime, "capture", lambda *_: pytest.fail("terminal leaf must not be evaluated"))
-    steps, end, leaf = runtime.simulate(NS(env=env), (0, 1), contract)
+    result = runtime.simulate(NS(env=env), (0, 1), contract)
+    steps, end, leaf = result.steps, result.outcome, result.leaf
     assert steps == [5] and end == Outcome("Missed Exit", False, True) and leaf is None
     s = tree(size=1)
     s.reserve(0)
@@ -1039,3 +1045,73 @@ def test_branch_restores_exact_root_and_excludes_intervention(tmp_path, monkeypa
     samples = list(examples(tmp_path, contract, "collect", "m", 1, provenance=provenance))
     assert len(samples) == 1 and samples[0][-1] == pytest.approx((exp(-1/250), 0))
     assert provenance[0]["branch_step"] == 1 and provenance[0]["samples"] == 1
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_lc5_low_prior_first_sweep_and_reuse(warm):
+    from src.j2_mcts import ACTION_ORDER
+    root = node(15)
+    root.value = Value(.8, .1)
+    changes = {i for i, a in enumerate(ACTION_ORDER) if a[1]}
+    for i, e in root.edges.items():
+        e.prior = 1e-20 if i in changes else .2
+        if warm:
+            e.n, e.w, e.child = 3, .9, node(5, str((i,)))
+            e.child.value = Value(.45, .3)
+    cfg = scored_tree(15, microsteps=1200, searches=128, max_depth=20, verify_fraction=.4,
+                      lc_rollout_macros=5, policy_target="completed_q", q_shrinkage=4).config
+    s = Search(root, cfg, gumbel={i: -30 for i in changes})
+    k = 0
+    while True:
+        while t := s.reserve(k):
+            assert s.spent + s.reserved <= 1200
+            assert bool(t.lc_rollout_macros) == (k < 15 and t.actions[0] in changes)
+            k += 1
+        if not s.pending:
+            break
+        for key, t in reversed(list(s.pending.items())):
+            s.complete(key, [5]*len(t.path), child=node(5, str(t.actions)), value=Value(.45, .3),
+                       rollout_steps=5*t.lc_rollout_macros, endpoint=Value(.9, .2) if t.lc_rollout_macros else None)
+    row = s.decision()
+    assert [len(p["actions"]) for p in row["phases"]] == [15, 8, 4, 2]
+    assert row["phases"][-1]["verify"] and row["phases"][-1]["start_steps"] <= 720
+    assert set(row["lc_backups"]) == changes and sum(row["pi"]) == pytest.approx(1)
+    for i in changes:
+        assert row["lc_backups"][i]["q"] == pytest.approx(.9*exp(-3/250)-.2)
+        assert root.edges[i].child.value == Value(.45, .3)
+        assert row["root_stats"][i]["inherited"] == (3 if warm else 0)
+
+
+def test_lc5_actual_cost_and_dead_end_mask():
+    s = scored_tree(3, microsteps=1200, searches=128, verify_fraction=.4,
+                    lc_rollout_macros=5, policy_target="completed_q")
+    assert [s.reserve(k).cost for k in range(3)] == [5, 30, 30]
+    s.complete(0, [5], child=node(), value=Value(.4, .2))
+    s.complete(1, [2], outcome=Outcome("Collision", False, True))
+    s.complete(2, [5], child=node(), value=Value(.8, .1), rollout_steps=2, endpoint=Value(0., 1.))
+    row = s.decision()
+    assert row["microsteps"] == 14 and s.reserved == 0
+    assert row["pi"][1] == 0 and row["pi"][2] > 0
+    assert not s.root.edges[2].dead_end and s.root.edges[2].q == -1.
+    with pytest.raises(ValueError):
+        replace(s.config, speed_time_scale=100)
+    with pytest.raises(ValueError):
+        replace(s.config, fail_decay_scale=20)
+
+
+def test_eplus_replay_resume(tmp_path):
+    from src.j2_mcts_v4_train import ReplayWindow
+    pool = ReplayWindow(volume=10)
+    for n in range(1, 31):
+        pool.append([torch.arange(n)], "eplus", 1, str(n))
+        pool.draw(torch.Generator().manual_seed(42+n))
+    path = tmp_path / "replay.pt"
+    pool.save(path, "r30")
+    other = ReplayWindow(volume=10)
+    with pytest.raises(ValueError):
+        other.restore(path, "wrong", 30, "eplus", 1)
+    other.restore(path, "r30", 30, "eplus", 1)
+    for obj in (pool, other):
+        obj.append([torch.arange(31)], "eplus", 1, "r30")
+    assert torch.equal(pool.draw(torch.Generator().manual_seed(73)), other.draw(torch.Generator().manual_seed(73)))
+    assert pool.sources == other.sources and other.step == 31

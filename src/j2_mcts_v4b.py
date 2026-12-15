@@ -48,6 +48,7 @@ class Halving:
     def __init__(self, search):
         self.active = [i for i, e in search.root.edges.items() if not e.dead_end]
         self.history = []
+        self.covering = any(search.first_rollout(i) for i in self.active)
         self.prefix = {}
         self._begin(search)
 
@@ -85,7 +86,12 @@ class Halving:
                     return None
                 self._begin(search)
                 continue
-            left = (self.step_limit - search.spent - search.reserved) // MACRO_STEPS
+            # Only the first sweep may borrow from later screening phases.
+            # Inherited straight edges can require more than one macro each.
+            first = (self.covering and len(self.history) == 1 and not self.final
+                     and any(not edges[i].pending and edges[i].n == self.start[i] for i in live))
+            ceiling = int(cfg.microsteps * (1 - cfg.verify_fraction)) if first else self.step_limit
+            left = (ceiling - search.spent - search.reserved) // MACRO_STEPS
             if left > 0 and search.completed + len(search.pending) < self.count_limit:
                 def order(i):
                     e = edges[i]
@@ -101,8 +107,16 @@ class Halving:
                     if search.pending and order(i)[0] > order(ordered[0])[0]:
                         break
                     prefix = self.prefix.get(i, ()) if self.verify else ()
-                    ticket = search._descend(i, edges[i], min(left, cfg.max_depth), 0, prefix)
+                    room = left
+                    if first:
+                        # An unusually deep inherited line cannot starve low-prior LC actions.
+                        protected = sum(1 + n for j in live if j != i and (n := search.first_rollout(j)))
+                        room = max(1, left - protected)
+                    ticket = search._descend(i, edges[i], room, 0, prefix)
                     if ticket is not None:
+                        if first:
+                            self.step_limit = max(self.step_limit, search.spent + search.reserved + ticket.cost)
+                            self.history[-1]["step_limit"] = self.step_limit
                         return ticket
             if search.pending or self.final:
                 return None

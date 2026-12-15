@@ -52,9 +52,20 @@ def serve(conn, model, batch_size, wait_ms):
                 if item is None:
                     return
                 batch.append(item)
-            ids, obs, masks = zip(*batch)
+            # One request per leaf. A rollout adds a value row to the same
+            # forward pass, keeping the policy aligned with the actual tree state.
+            inputs = [item[1:3] for item in batch]
+            value_rows = list(range(len(batch)))
+            for i, item in enumerate(batch):
+                if len(item) == 4:
+                    value_rows[i] = len(inputs)
+                    inputs.append(item[3])
+            obs, masks = zip(*inputs)
             logits, values = model(torch.tensor(obs, dtype=torch.float32), torch.tensor(masks, dtype=torch.bool))
-            conn.send(list(zip(ids, logits.softmax(-1).tolist(), values.tolist())))
+            policies = logits[:len(batch)].softmax(-1).tolist()
+            values = values.tolist()
+            conn.send([(item[0], policies[i], values[i], values[value_rows[i]]) if len(item) == 4
+                       else (item[0], policies[i], values[i]) for i, item in enumerate(batch)])
 
 
 if __name__ == "__main__":

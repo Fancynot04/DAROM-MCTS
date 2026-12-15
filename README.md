@@ -16,6 +16,12 @@ V4-B 沿用 [V4 入口](src/j2_mcts_v4.py)、J2 观测、真实 SUMO 分支、�
 - 仅策略迭代采集时，`score` 和 `halving` 使用顶层 `"root_noise": {"gumbel_scale": 1.0}`，每次决策抽一次，筛选与最终选择共用。设为 0 时关闭。评估和开发验证均关闭噪声。PUCT 基线保留 Dirichlet 配置。
 - `search.policy_target` 默认 `visits`。设为 `completed_q` 时，用 V_mix 补未访问项，按网络 log 先验与缩放后的 Q 求 softmax。策略标签不含噪声或决策收缩。非法与已证明失败项概率为零，整根无解时仍仅训练价值头。
 
+### EPlus 根换道短推演
+
+在原版 EPlus 的 `halving` 配置设置 `search.lc_rollout_macros=5`（默认 0）。每个未判死的合法换道动作在本次决策首次访问时先走 0.5 秒，再以零横向意图闭环跟车最多 2.5 秒。复用根保留全部历史统计。首轮按需从后续筛选阶段借微步，128/1200、末轮占 40% 时筛选共用 720 微步。一次完整首评预留 30 微步，终局按实际步数结算。后缀终局只影响估值，首步子节点保留原始策略和价值。`decisions.jsonl` 中的 `lc_rollouts`、`lc_backups` 记录实际回传次数和折扣前后数值。成功项按 250 秒指数折扣，失败项不衰减，配置只接受 `speed_time_scale=250`、`fail_decay_scale=null`。
+
+可用 `--prepare-only` 在独立输出目录检查 manifest。LC5 迭代每轮保留模型与轨迹，末轮另存 `update/replay.pt`。续跑时使用原配置，将 `rounds` 增至目标总轮次，新增 `resume_from` 指向原运行目录，另指定新的 `--output`。程序核对源码、输入、原配置、种子前缀和模型哈希，恢复回放张量及抽样计数，从下一轮开始。Adam 沿用原版每轮重建方式。
+
 ### 训练动作采样与同状态分叉
 
 以下两个顶层选项只适用于 `iterate`，默认都为 0，开发验证和正式评估均不启用。

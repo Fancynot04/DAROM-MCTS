@@ -533,8 +533,11 @@ def compare(job, spec, output, index):
         atomic_json(output / f"through-group-{group}.json", report)
 
 
-def run(spec, output):
+def run(spec, output, *, prepare_only=False):
     stage = spec["stage"]
+    resume = spec.get("resume_from")
+    if resume and (stage != "iterate" or "probes" in spec):
+        raise ValueError("Resume requires iteration without fixed probes")
     if stage not in ("expert", "iterate", "evaluate", "compare"):
         raise ValueError("Unknown V4 stage")
     contract = contract_for(spec["contract"])
@@ -607,17 +610,33 @@ def run(spec, output):
             spec = dict(spec, evaluation_searches=EVALUATION_SEARCHES)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          text=True, capture_output=True)
-    output.mkdir(parents=True, exist_ok=False)
-    atomic_json(output / "manifest.json", dict(spec=spec, version=contract.version,
+    manifest = dict(spec=spec, version=contract.version,
                 obs_dim=contract.obs_dim, input_hash=sha256(index_file), source_commit=git.stdout.strip() or None,
-                source_hashes=evaluation_fingerprint(), actions=ACTION_ORDER))
+                source_hashes=evaluation_fingerprint(), actions=ACTION_ORDER)
+    start = 0
+    if resume:
+        previous = Path(resume)
+        old = json.loads((previous / "manifest.json").read_text())
+        start = old["spec"]["rounds"]
+        expected = dict(spec, rounds=start, seed_schedule=schedule[:start])
+        expected.pop("resume_from")
+        if (start >= len(schedule) or old["spec"] != expected or any(
+                old[key] != manifest[key] for key in ("version", "input_hash", "source_hashes"))):
+            raise ValueError("Continuation must extend the original schedule unchanged")
+        last = previous / f"round-{start}" / "update"
+        checkpoint = last / "model.pt"
+        replay.restore(last / "replay.pt", sha256(checkpoint), start, contract.version, settings.c)
+    output.mkdir(parents=True, exist_ok=False)
+    atomic_json(output / "manifest.json", manifest)
+    if prepare_only:
+        return
     if stage == "compare":
         compare(job, spec, output, index)
     elif stage == "expert":
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
         fit(paths, output / "initial", contract, fit_config)
     elif stage == "iterate":
-        for step, round_seeds in enumerate(schedule, 1):
+        for step, round_seeds in enumerate(schedule[start:], start + 1):
             folder = output / f"round-{step}"
             job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
             paths = collect(job, folder, round_seeds, index, spec["environments"])
@@ -625,6 +644,8 @@ def run(spec, output):
                 paths = paths + collect_branches(job, folder, paths, spec["environments"])
             checkpoint = fit(paths, folder / "update", contract, fit_config,
                              parent=checkpoint, c=settings.c, replay=replay, probes=probes)
+            if step == len(schedule) and settings.lc_rollout_macros:
+                replay.save(folder / "update" / "replay.pt", sha256(checkpoint))
             if dev is not None and step % dev["every"] == 0:
                 evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
                                   contract=job["contract"], checkpoint=str(checkpoint),
@@ -644,6 +665,7 @@ def main():
     choices.add_argument("--episode", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="New directory for run artifacts")
     parser.add_argument("--replay-backend", choices=["fork"], help=argparse.SUPPRESS)
+    parser.add_argument("--prepare-only", action="store_true", help="Write and validate the manifest without collection")
     args = parser.parse_args()
     if args.episode:
         if args.replay_backend != "fork":
@@ -652,7 +674,7 @@ def main():
     else:
         if args.output is None:
             parser.error("Specify a new --output directory")
-        run(json.loads(args.config.read_text()), args.output)
+        run(json.loads(args.config.read_text()), args.output, prepare_only=args.prepare_only)
 
 
 if __name__ == "__main__":

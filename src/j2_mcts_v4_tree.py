@@ -9,6 +9,9 @@ from src.j2_mcts import ACTION_ORDER, DT, MACRO_STEPS
 from src.j2_mcts_v4b import Halving, improved_policy, scores
 
 
+SPEED_TIME_SCALE = 250.
+
+
 @dataclass(frozen=True)
 class Value:
     success: float
@@ -21,7 +24,7 @@ class Value:
     def earlier(self, seconds):
         if seconds < 0 or not isfinite(seconds):
             raise ValueError("Invalid elapsed simulation time")
-        return Value(self.success * exp(-seconds / 250.), self.failure)
+        return Value(self.success * exp(-seconds / SPEED_TIME_SCALE), self.failure)
 
     def score(self, c):
         return self.success - c * self.failure
@@ -77,8 +80,17 @@ class SearchConfig:
     verify_fraction: float = 0.
     q_shrinkage: float = 0.
     policy_target: str = "visits"
+    lc_rollout_macros: int = 0
+    speed_time_scale: float = SPEED_TIME_SCALE
+    fail_decay_scale: None = None
 
     def __post_init__(self):
+        if self.speed_time_scale != SPEED_TIME_SCALE or self.fail_decay_scale is not None:
+            raise ValueError("EPlus requires 250 s success discount and undiscounted failure")
+        if type(self.lc_rollout_macros) is not int or self.lc_rollout_macros not in (0, 5):
+            raise ValueError("Expected LC5 or disabled rollout")
+        if self.lc_rollout_macros and (self.root_mode != "halving" or self.microsteps > 1200):
+            raise ValueError("LC5 requires halving and at most 1200 microsteps")
         if self.root_mode not in ("puct", "score", "halving") or self.policy_target not in ("visits", "completed_q"):
             raise ValueError("Unknown root mode or policy target")
         if self.verify_fraction and self.root_mode != "halving":
@@ -162,10 +174,11 @@ class RootNoise:
 class Ticket:
     actions: tuple[int, ...]
     path: tuple[Edge, ...]
+    lc_rollout_macros: int = 0
 
     @property
     def cost(self):
-        return len(self.path) * MACRO_STEPS
+        return (len(self.path) + self.lc_rollout_macros) * MACRO_STEPS
 
 
 @dataclass
@@ -182,6 +195,13 @@ class Search:
     dead_end_nodes: int = 0
     dead_end_max_propagation_depth: int = 0
     gumbel: dict[int, float] = field(default_factory=dict)
+    lc_backups: dict = field(default_factory=dict)
+
+    def first_rollout(self, i):
+        edge = self.root.edges[i]
+        if ACTION_ORDER[i][1] and not edge.pending and edge.n == self.inherited[i]:
+            return self.config.lc_rollout_macros
+        return 0
 
     def __post_init__(self):
         self.inherited = {i: e.n for i, e in self.root.edges.items()}
@@ -200,13 +220,18 @@ class Search:
         for key in list(self.pending):
             self.release(key)
 
-    def complete(self, key, steps, *, outcome=None, child=None, value=None):
+    def complete(self, key, steps, *, outcome=None, child=None, value=None,
+                 rollout_steps=0, endpoint=None):
         """Back up actual edge durations, including a shortened final macro."""
         ticket = self.release(key)
         if not 1 <= len(steps) <= len(ticket.path) or any(s != MACRO_STEPS for s in steps[:-1]):
             raise ValueError("Invalid simulated prefix")
         if not 0 <= steps[-1] <= MACRO_STEPS:
             raise ValueError("Invalid last macro duration")
+        if (type(rollout_steps) is not int or not 0 <= rollout_steps <= ticket.lc_rollout_macros * MACRO_STEPS
+                or (outcome is not None and (rollout_steps or endpoint is not None))
+                or (outcome is None and bool(ticket.lc_rollout_macros) != (endpoint is not None))):
+            raise ValueError("Invalid rollout for reserved path")
         path = ticket.path[:len(steps)]
         last = path[-1]
         if outcome is not None:
@@ -221,6 +246,10 @@ class Search:
                 raise RuntimeError("Replayed leaf disagrees with tree")
             child.value = value
             last.child = last.child or child
+            # Keep the actual leaf network value for future mixed-Q roots.
+            # A terminal suffix only estimates value, it cannot prove a dead end.
+            if endpoint is not None:
+                value = endpoint.earlier(rollout_steps * DT)
         for edge, count in reversed(list(zip(path, steps))):
             value = value.earlier(count * DT)
             edge.n += 1
@@ -240,7 +269,10 @@ class Search:
             # Reset at a terminal or horizon instead of replaying it for more votes.
             self.halving.prefix[ticket.actions[0]] = (
                 ticket.actions if outcome is None and len(path) < self.config.max_depth else ())
-        self.spent += sum(steps)
+        if endpoint is not None:
+            self.lc_backups[ticket.actions[0]] = dict(steps=rollout_steps, s=endpoint.success,
+                f=endpoint.failure, root_s=value.success, root_f=value.failure, q=value.score(self.config.c))
+        self.spent += sum(steps) + rollout_steps
         self.completed += 1
         self.depths[len(steps)] += 1
         self.action_depths.setdefault(ticket.actions[0], Counter())[len(steps)] += 1
@@ -264,6 +296,8 @@ class Search:
     def _descend(self, i, edge, remaining, depth, prefix=()):
         if edge.dead_end:
             return None
+        if depth == 0 and (extra := self.first_rollout(i)):
+            return Ticket((i,), (edge,), min(extra, remaining - 1))
         if edge.child is None or depth + 1 == self.config.max_depth:
             if not edge.pending:
                 return Ticket((i,), (edge,))
@@ -313,6 +347,8 @@ class Search:
                 pi = improved_policy(targets, len(visits))
             extra = dict(root_scores=ranking, mixed_value=mix, gumbel=self.gumbel,
                          finalists=candidates, phases=self.halving.history if self.halving else [])
+        if self.config.lc_rollout_macros:
+            extra.update(lc_rollouts=len(self.lc_backups), lc_backups=self.lc_backups)
         return dict(action=selected, pi=pi, **extra,
                     visits=visits, completed=self.completed, microsteps=self.spent,
                     dead_end=self.root.dead_end, dead_end_nodes=self.dead_end_nodes,

@@ -171,6 +171,23 @@ class ReplayWindow:
             return tensors
         return [torch.cat(column) for column in zip(*self.history)]
 
+    def save(self, path, model_hash):
+        data = dict(history=list(self.history), sources=list(self.sources), objective=self.objective,
+                    step=self.step, volume=self.volume, rounds=self.history.maxlen, model_hash=model_hash)
+        atomic_write(path, lambda f: torch.save(data, f))
+
+    def restore(self, path, model_hash, step, version, c):
+        data = torch.load(path, map_location="cpu", weights_only=True)
+        if (self.step or data["step"] != step or data["model_hash"] != model_hash
+                or data["volume"] != self.volume or data["rounds"] != self.history.maxlen
+                or data["objective"] != (version, c) or len(data["sources"]) != len(data["history"])
+                or len(data["history"]) != min(step, self.history.maxlen or step)):
+            raise ValueError("Replay and checkpoint do not match")
+        self.history.extend(data["history"])
+        self.sources.extend(data["sources"])
+        self.objective = data["objective"]
+        self.step = step
+
     def draw(self, generator):
         sizes = [s["samples"] for s in self.sources]
         total, new = sum(sizes), sizes[-1]
