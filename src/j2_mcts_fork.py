@@ -225,18 +225,21 @@ class ForkRollouts:
                 self.child_peak_rss_kib = max(self.child_peak_rss_kib, usage.ru_maxrss)
         return results
 
+    def _isolate_child(self):
+        if self.writers:
+            null = os.open(os.devnull, os.O_WRONLY)
+            try:
+                for fd in self.writers:
+                    os.dup2(null, fd)
+            finally:
+                os.close(null)
+        # Real-driving telemetry belongs exclusively to the parent.
+        self.live.env._driving_recorder = None
+
     def _child(self, write_fd, evaluate):
         ready = perf_counter()
         try:
-            if self.writers:
-                null = os.open(os.devnull, os.O_WRONLY)
-                try:
-                    for fd in self.writers:
-                        os.dup2(null, fd)
-                finally:
-                    os.close(null)
-            # Real-driving telemetry belongs exclusively to the parent.
-            self.live.env._driving_recorder = None
+            self._isolate_child()
             ready = perf_counter()
             result = evaluate(self.live)
             record = (result, None, ready, perf_counter() - ready)

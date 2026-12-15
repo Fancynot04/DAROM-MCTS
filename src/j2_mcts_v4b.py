@@ -86,9 +86,9 @@ class Halving:
                     return None
                 self._begin(search)
                 continue
-            # Only the first sweep may borrow from later screening phases.
+            # Only the first sweep of each phase can borrow from later screening.
             # Inherited straight edges can require more than one macro each.
-            first = (self.covering and len(self.history) == 1 and not self.final
+            first = (self.covering and not self.final
                      and any(not edges[i].pending and edges[i].n == self.start[i] for i in live))
             ceiling = int(cfg.microsteps * (1 - cfg.verify_fraction)) if first else self.step_limit
             left = (ceiling - search.spent - search.reserved) // MACRO_STEPS
@@ -122,6 +122,15 @@ class Halving:
                 return None
             ranked, _, _ = scores(search)
             if any(i not in ranked or edges[i].n == self.start[i] for i in live):
+                if (self.covering and cfg.verify_fraction and all(i in ranked for i in live)
+                        and search.completed > 0 and len(self.history) > 1):
+                    # All survivors already have a comparison. Never spend the
+                    # verification reserve on an extra screening sweep.
+                    self.history[-1]["partial_rescreen"] = True
+                    live.sort(key=lambda i: (-ranked[i], -edges[i].n, i))
+                    self.active = live[:2]
+                    self._begin(search)
+                    continue
                 # A small phase budget cannot justify eliminating unseen actions.
                 # Spend the remaining budget evenly and decide from completed visits.
                 self.final = True

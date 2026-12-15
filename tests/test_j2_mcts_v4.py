@@ -224,7 +224,7 @@ def test_async_tree_with_out_of_order_results_and_real_batches(tmp_path, mode):
             self.jobs = {}
             self.started = self.reaped = self.peak_inflight = 0
 
-        def dispatch(self, key, actions, macros):
+        def dispatch(self, key, actions, macros, verify):
             r, w = os.pipe()
             os.close(w)
             self.jobs[r] = key, actions, macros
@@ -1115,3 +1115,46 @@ def test_eplus_replay_resume(tmp_path):
         obj.append([torch.arange(31)], "eplus", 1, "r30")
     assert torch.equal(pool.draw(torch.Generator().manual_seed(73)), other.draw(torch.Generator().manual_seed(73)))
     assert pool.sources == other.sources and other.step == 31
+
+
+def test_verify_line_exact_extension_and_reset(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    from src.j2_mcts_v4_runtime import Branches, Simulation, VerificationLine
+    b = Branches(None, tmp_path, (), None, None)
+    sent, retired = [], []
+
+    def make():
+        conn = NS(fileno=lambda: 42, send=sent.append, recv=lambda: Simulation([5]*len(sent[-1])))
+        return VerificationLine(1, conn)
+
+    monkeypatch.setattr(b, "_open_line", make)
+    monkeypatch.setattr(b, "_retire", lambda i: retired.append(b.lines.pop(i).actions))
+    for k, path in enumerate([(0, 3), (0, 3, 9), (0, 3, 9, 12, 6), (0, 6), (0, 6)]):
+        b._extend(k, path)
+        with pytest.raises(RuntimeError, match="Concurrent"):
+            b._extend(k+1, path)
+        key, result = b.receive(42)
+        assert key == k and result.steps == [5]*len(path) and not b.jobs
+    assert b.cached_steps == 25 and sent == [(0, 3), (9,), (12, 6), (0, 6), (0, 6)]
+    assert retired == [(0, 3, 9, 12, 6), (0, 6)]
+
+
+def test_lc5_deep_rescreen_keeps_verify_budget():
+    s = scored_tree(10, microsteps=1200, searches=128, max_depth=20, verify_fraction=.4,
+                    lc_rollout_macros=5, policy_target="completed_q")
+    # Emulate a warm second phase whose inherited lines exceed its equal share.
+    for e in s.root.edges.values():
+        e.n = 1
+        for _ in range(19):
+            e.child = node(1)
+            e = e.child.edges[0]
+    s.spent, s.completed = 335, 10
+    s.halving.active = [0, 1, 2, 3, 4]
+    s.halving._begin(s)
+    for k in range(3):
+        t = s.reserve(k)
+        assert len(t.actions) == 20
+        s.complete(k, [5]*20, child=node(1), value=Value(.6, .1))
+    assert s.reserve(3) and s.halving.verify
+    assert s.halving.history[-1]["start_steps"] <= 720
+    assert s.halving.history[-2]["partial_rescreen"]

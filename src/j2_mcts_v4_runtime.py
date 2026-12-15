@@ -12,7 +12,7 @@ import subprocess
 import sys
 from time import perf_counter
 
-from src.j2_mcts import ACTION_ORDER, advance_macro, following_acceleration, legal_actions, root_state
+from src.j2_mcts import ACTION_ORDER, MACRO_STEPS, advance_macro, following_acceleration, legal_actions, root_state
 from src.j2_mcts_fork import ForkDeadline, ForkRollouts, require_single_thread
 from src.j2_mcts_v4_tree import DrivingContract, Node, Outcome, Search, Value
 
@@ -113,6 +113,13 @@ def inference(checkpoint, config, contract, deadline=None):
             raise RuntimeError(f"Inference exited with {process.returncode}")
 
 
+@dataclass
+class VerificationLine:
+    pid: int
+    conn: Connection
+    actions: tuple = ()
+
+
 class Branches(ForkRollouts):
     """Each fork sees the same live root. Close sibling and model IPC in the child."""
 
@@ -122,9 +129,85 @@ class Branches(ForkRollouts):
         self.model = model
         self.contract = contract
         self.jobs = {}
+        self.lines = {}
+        self.cached_steps = 0
 
-    def dispatch(self, key, actions, lc_rollout_macros):
+    def _close_siblings(self):
+        self.model.close()
+        for line in self.lines.values():
+            line.conn.close()
+        for fd, (_, _, data) in self.jobs.items():
+            if isinstance(data, bytearray):
+                os.close(fd)
+
+    def _open_line(self):
+        parent, child = socket.socketpair()
+        try:
+            pid = os.fork()
+        except BaseException:
+            parent.close()
+            child.close()
+            raise
+        if not pid:
+            parent.close()
+            with Connection(child.detach()) as stream:
+                try:
+                    self._close_siblings()
+                    self._isolate_child()
+                    while (suffix := stream.recv()) is not None:
+                        stream.send(simulate(self.live, suffix, self.contract))
+                    os._exit(0)
+                except BaseException as exc:
+                    try:
+                        stream.send(f"{type(exc).__name__}: {exc}")
+                    finally:
+                        os._exit(1)
+        child.close()
+        self.started += 1
+        return VerificationLine(pid, Connection(parent.detach()))
+
+    def _retire(self, action, abort=False):
+        line = self.lines.pop(action)
+        fd = line.conn.fileno()
+        self.jobs.pop(fd, None)
+        try:
+            if abort:
+                os.kill(line.pid, signal.SIGKILL)
+            else:
+                line.conn.send(None)
+        except (BrokenPipeError, ConnectionResetError, ProcessLookupError):
+            pass
+        finally:
+            line.conn.close()
+            _, status = os.waitpid(line.pid, 0)
+            self.reaped += 1
+        if status and not abort:
+            raise RuntimeError(f"Verification worker failed ({status})")
+
+    def _extend(self, key, actions):
+        # Verification has at most one outstanding path per finalist. Only
+        # continue an exact prefix within this decision, never across roots.
+        i = actions[0]
+        line = self.lines.get(i)
+        if line is not None:
+            if line.conn.fileno() in self.jobs:
+                raise RuntimeError("Concurrent verification on the same line")
+            if len(actions) <= len(line.actions) or actions[:len(line.actions)] != line.actions:
+                self._retire(i)
+                line = None
+        if line is None:
+            self.lines[i] = line = self._open_line()
+        prefix = len(line.actions)
+        line.conn.send(actions[prefix:])
+        line.actions = actions
+        self.jobs[line.conn.fileno()] = (line.pid, key, (i, prefix))
+        self.peak_inflight = max(self.peak_inflight, len(self.jobs))
+
+    def dispatch(self, key, actions, lc_rollout_macros, verify=False):
         require_single_thread()
+        if verify and not lc_rollout_macros:
+            self._extend(key, actions)
+            return
         read, write = os.pipe()
         try:
             pid = os.fork()
@@ -134,9 +217,8 @@ class Branches(ForkRollouts):
             raise
         if not pid:
             try:
-                self.model.close()
-                for fd in (*self.jobs, read):
-                    os.close(fd)
+                self._close_siblings()
+                os.close(read)
                 self._child(write, lambda live: simulate(live, actions, self.contract, lc_rollout_macros))
             finally:
                 os._exit(1)
@@ -147,6 +229,18 @@ class Branches(ForkRollouts):
 
     def receive(self, fd):
         pid, key, data = self.jobs[fd]
+        if isinstance(data, tuple):
+            i, prefix = data
+            result = self.lines[i].conn.recv()
+            if not isinstance(result, Simulation):
+                raise RuntimeError(f"Verification branch {key} failed: {result}")
+            del self.jobs[fd]
+            # Charge the original root-to-leaf length even for cached transitions.
+            result.steps[:0] = [MACRO_STEPS] * prefix
+            self.cached_steps += MACRO_STEPS * prefix
+            if result.outcome:
+                self._retire(i)
+            return key, result
         chunk = os.read(fd, 65536)
         if chunk:
             data.extend(chunk)
@@ -163,6 +257,8 @@ class Branches(ForkRollouts):
         return key, result
 
     def cancel(self):
+        for action in list(self.lines):
+            self._retire(action, abort=self.lines[action].conn.fileno() in self.jobs)
         for fd, (pid, _, _) in list(self.jobs.items()):
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -196,7 +292,8 @@ def run_search(search, branches, deadline=None):
                     break
                 if deadline is not None and perf_counter() >= deadline:
                     raise ForkDeadline("Episode wall limit reached")
-                branches.dispatch(serial, ticket.actions, ticket.lc_rollout_macros)
+                verify = bool(search.config.lc_rollout_macros and search.halving.verify)
+                branches.dispatch(serial, ticket.actions, ticket.lc_rollout_macros, verify)
                 serial += 1
             if not search.pending:
                 return search.decision()
@@ -245,6 +342,8 @@ def plan(state, previous, config, branches, deadline=None, root_noise=None, samp
     row = run_search(search, branches, deadline)
     row.update(reused=reused, forks=branches.started, reaped=branches.reaped,
                peak_inflight=branches.peak_inflight)
+    if config.lc_rollout_macros:
+        row["cached_verify_microsteps"] = getattr(branches, "cached_steps", 0)
     if sampler is not None and row["action"] is not None:
         sampler(row)
         row["selected_depths"] = row["root_stats"][row["action"]]["depths"]
