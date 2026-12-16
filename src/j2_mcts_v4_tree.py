@@ -111,8 +111,8 @@ class SearchConfig(SearchOptions):
             raise ValueError("lc_rollout_macros must be a non-negative integer")
         if any(type(x) is not int for x in (self.workers, self.searches, self.microsteps, self.batch_size)):
             raise ValueError("Search counts must be integers")
-        if self.workers not in (8, 16, 32):
-            raise ValueError("Expected 8/16/32 workers")
+        if self.workers not in (8, 10, 12, 16, 32):
+            raise ValueError("Expected 8/10/12/16/32 workers")
         if min(self.searches, self.batch_size) < 1 or self.microsteps < MACRO_STEPS:
             raise ValueError("Invalid search or inference budget")
         if self.lc_rollout_macros and self.microsteps > EVALUATION_MICROSTEPS:
