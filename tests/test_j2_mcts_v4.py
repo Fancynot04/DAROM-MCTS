@@ -326,10 +326,14 @@ def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, 
     import src.j2_mcts_v4 as entry
 
     monkeypatch.setattr(entry, "contract_for", lambda name: SimpleNamespace(version="stub", obs_dim=2))
+    from threading import Barrier
+    both_budgets = Barrier(2, timeout=5)
     calls = []
 
     def launch(folder):
         job = json.loads(folder.with_suffix(".json").read_text())
+        if job["seed"] == 10:
+            both_budgets.wait()
         limit = job["search"]["searches"]
         assert folder.parent.name == f"search-{limit}" and entry.training_noise(job) is None
         assert job["search"] == dict(spec["search"], searches=limit)
@@ -355,8 +359,12 @@ def test_evaluation_repeats_paired_traffic_without_noise(tmp_path, monkeypatch, 
                 traffic="archive", binary="binary", environments=1, checkpoint=str(checkpoint),
                 search=entry.asdict(tree(c=c).config))
     entry.run(spec, tmp_path / "run")
-    limits = [128, 64, 32]
-    assert calls == [(limit, seed, entry.sha256(checkpoint)) for limit in limits for seed in (10, 20)]
+    limits = [128, 64]
+    assert sorted(calls) == sorted((limit, seed, entry.sha256(checkpoint)) for limit in limits for seed in (10, 20))
+    assert not (tmp_path / "run/search-32").exists()
+    timing = json.loads((tmp_path / "run/timing.json").read_text())
+    assert timing["searches"] == limits and timing["wall_s"] > 0 and timing["episodes_per_budget"] == 2
+    assert timing["parent_hash"] == entry.sha256(checkpoint)
     assert spec["search"]["searches"] == 128
     assert json.loads((tmp_path / "run/manifest.json").read_text())["spec"]["evaluation_searches"] == limits
     for limit in limits:
@@ -585,6 +593,31 @@ def test_full_replay_training_with_isolated_validation(tmp_path, monkeypatch):
     monkeypatch.setattr(entry, "launch", launch)
     entry.run(spec, tmp_path / "run")
     assert validations == ["round-2", "round-4"]
+    timing = json.loads((tmp_path / "run/timing.json").read_text())
+    assert len(timing["rounds"]) == 4 and len(timing["validation"]) == 2
+    assert all(r["collect_s"] >= 0 and r["fit_and_save_s"] >= 0 for r in timing["rounds"])
+    assert all(v["wall_s"] >= 0 for v in timing["validation"])
+    total = 0
+    for i in range(1, 5):
+        rd = tmp_path / f"run/round-{i}"
+        record = json.loads((rd / "update/training.json").read_text())
+        assert record["gradient_steps"] == "auto"
+        assert record["updates"] == sum(e["updates"] for e in record["replay"]["epochs"])
+        total += record["updates"]
+        assert record["cumulative_updates"] == total == timing["rounds"][i-1]["cumulative_updates"]
+        comparison = record["next_batch"]
+        assert comparison["after_hash"] == record["parent_hash"]
+        assert len(comparison["after"]["episodes"]) == 1
+        if i == 1:
+            assert comparison["before"] is None and comparison["delta"] is None
+        else:
+            assert comparison["before_hash"] == previous["parent_hash"]
+            assert comparison["after_hash"] == previous["model_hash"]
+            for key in ("policy_kl", "success_mse", "failure_mse"):
+                assert comparison["delta"][key] == pytest.approx(
+                    comparison["after"]["mean"][key] - comparison["before"]["mean"][key])
+        previous = record
+    assert total == timing["cumulative_updates"]
     update = tmp_path / "run/round-4/update"
     stats = json.loads((update / "training.json").read_text())["replay"]
     assert stats["pool_samples"] == 4 and stats["epochs"][0]["historical_samples"] == 3
@@ -1158,3 +1191,211 @@ def test_lc5_deep_rescreen_keeps_verify_budget():
     assert s.reserve(3) and s.halving.verify
     assert s.halving.history[-1]["start_steps"] <= 720
     assert s.halving.history[-2]["partial_rescreen"]
+
+
+@pytest.mark.parametrize("env,workers", [(2, 16), (3, 10), (4, 8), (2, 12)])
+def test_resource_envelope(env, workers):
+    from src.j2_mcts_v4_schedule import configure
+    search = vars(replace(tree().config, workers=workers))
+    spec = dict(stage="iterate", search=search, environments=env, validation={})
+    settings = configure(spec)
+    assert settings["concurrent_environments"] == env and settings["async_validation"]
+    assert settings["search"] == search and "max_search_workers" not in spec
+    assert not configure(dict(spec, async_validation=False))["async_validation"]
+    assert not configure(dict(spec, environments=1))["async_validation"]
+    with pytest.raises(ValueError, match="max_search_workers"):
+        configure(dict(spec, max_search_workers=env * workers - 1))
+
+
+def test_formal_concurrency_includes_both_budgets():
+    from src.j2_mcts_v4_schedule import configure
+    spec = dict(stage="evaluate", search={"c": 1})
+    result = configure(spec)
+    assert result["evaluation_searches"] == [128, 64]
+    assert result["parallel_budgets"] and result["concurrent_environments"] == 2
+    assert result["search"]["workers"] == 16
+    for change in (dict(evaluation_searches=[128, 64, 32]), dict(environments=2),
+                   dict(environments=True), dict(environments=0), dict(max_search_workers=31),
+                   dict(parallel_budgets=False)):
+        with pytest.raises(ValueError):
+            configure(dict(spec, **change))
+
+
+def test_async_development_shares_slots_and_drains():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+    from src.j2_mcts_v4_schedule import TrainingSchedule
+    started, train, finished = Event(), Event(), Event()
+    active = set()
+    lock = Lock()
+
+    def launch(key):
+        with lock:
+            active.add(key)
+            assert len(active) <= 2
+        if key == "dev":
+            started.set()
+            assert train.wait(5)
+            finished.set()
+        else:
+            train.set()
+        with lock:
+            active.remove(key)
+
+    def collect(job, folder, seeds, index, environments, run_episode):
+        assert environments == 1 and job == {"checkpoint": "frozen"}
+        run_episode("dev")
+
+    with TrainingSchedule(dict(environments=2, async_validation=True), launch) as tasks:
+        tasks.validate(collect, {"checkpoint": "frozen"}, None, [3], {})
+        assert started.wait(5)
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(tasks.episode, ["train", "branch"]))
+    assert finished.is_set() and not active
+
+
+def test_validation_and_budget_failures_propagate(tmp_path):
+    from src.j2_mcts_v4_schedule import TrainingSchedule, evaluate
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("failed episode")
+
+    with pytest.raises(RuntimeError, match="failed episode"):
+        with TrainingSchedule(dict(environments=2, async_validation=True), fail) as tasks:
+            tasks.validate(fail, {}, None, [], {})
+    with pytest.raises(RuntimeError, match="failed episode"):
+        evaluate(fail, fail, dict(search={}), dict(environments=1, seeds=[1]), tmp_path, {})
+    assert not (tmp_path / "timing.json").exists()
+
+
+def test_published_pairs_keep_model_settings_and_holdout():
+    import json
+    from pathlib import Path
+    from src.j2_mcts_v4_schedule import configure
+
+    recipes = list((Path(__file__).resolve().parents[1] / "conf").glob("j2-mcts-v4-*-train.json"))
+    assert recipes
+    for path in recipes:
+        formal = path.with_name(path.name.replace("-train.json", "-eval.json"))
+        train, evaluation = [configure(json.loads(p.read_text())) for p in (path, formal)]
+        assert train["stage"] == "iterate" and evaluation["stage"] == "evaluate"
+        assert train["search"] == evaluation["search"]
+        cfg = SearchConfig(**train["search"])
+        assert (cfg.searches, cfg.microsteps, cfg.max_depth, cfg.workers) == (128, 1200, 20, 16)
+        assert train["environments"] == evaluation["concurrent_environments"] == 2
+        assert train["async_validation"] and len(train["checkpoint_hash"]) == 64
+        assert train["seeds"] == list(range(46101, 46301))
+        assert train["validation"] == dict(every=25, seeds=list(range(46401, 46411)))
+        assert train["episodes_per_round"] == 2 and train["gradient_steps"] == "auto"
+        assert train["rounds"] == 300
+        assert train["fit"]["epochs"] == 1 and train["fit"]["batch_size"] == 256
+        assert train["fit"]["optimizer"] == "Adam" and train["fit"]["lr"] == .0003
+        from src.j2_mcts_v4 import training_schedule
+        seeds = train["seeds"]
+        new = training_schedule(seeds, train["rounds"], train["episodes_per_round"], train["fit"]["seed"])
+        old = training_schedule(seeds, 60, 10, train["fit"]["seed"])
+        assert [x for batch in new for x in batch] == [x for batch in old for x in batch]
+        assert train["replay_volume"] == 10
+        assert train["policy_window_rounds"] * train["episodes_per_round"] == 100
+        assert train["replay_round_decay"] ** 5 == pytest.approx(.9)
+        assert evaluation["checkpoint"].endswith(f"/round-{train['rounds']}/update/model.pt")
+        assert evaluation["seeds"] == list(range(22001, 22051))
+        assert evaluation["evaluation_searches"] == [128, 64]
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, None, "2"])
+def test_gradient_steps_rejects_invalid_budget(bad):
+    from src.j2_mcts_v4_schedule import configure
+
+    with pytest.raises(ValueError, match="gradient_steps"):
+        configure(dict(stage="iterate", gradient_steps=bad, fit=dict(epochs=1)))
+
+
+def test_fixed_steps_and_fresh_batch_scoring(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from src.agents.j2_mcts_v4 import PolicyValue
+    from src.experiment_tracking import sha256
+    from src.j2_mcts_v4_schedule import configure
+    from src.j2_mcts_v4_train import FitConfig, ReplayWindow, fit
+
+    with pytest.raises(ValueError, match="gradient_steps"):
+        configure(dict(stage="evaluate", gradient_steps=2))
+    with pytest.raises(ValueError, match="epochs"):
+        configure(dict(stage="iterate", gradient_steps=2, fit=dict(epochs=2)))
+    cfg = configure(dict(stage="iterate", gradient_steps=3, fit=dict(epochs=1)))
+    assert cfg["gradient_steps"] == 3
+    contract = SimpleNamespace(version="test", obs_dim=2)
+    path = tmp_path / "init.pt"
+    torch.save(dict(model=PolicyValue(2).state_dict(), version="test", obs_dim=2,
+                    speed_time_scale=100., fail_decay_scale=20.), path)
+    replay = ReplayWindow(volume=10)
+    config = FitConfig("Adam", .0003, 1, 2, (1., 1., 1.), 42)
+    original = torch.optim.Adam.step
+    steps = []
+
+    def step(self, *args, **kwargs):
+        steps.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.optim.Adam, "step", step)
+    for i, budget in enumerate([3, 1], 1):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        summary = dict(stage="collect", seed=i, version="test", duration_s=1.,
+                       parent_hash=sha256(path), c=1, outcome=dict(reason="Arrived", arrived=True, hard=False))
+        (folder / "summary.json").write_text(json.dumps(summary))
+        row = dict(obs=[1., 0.], legal=[True]*15, pi=[1.] + [0.]*14, applied=True, action=0)
+        (folder / "decisions.jsonl").write_text("\n".join(json.dumps(dict(row, elapsed_s=t)) for t in [0., .5]))
+        path = fit([folder], folder / "update", contract, config, parent=path, c=1, replay=replay,
+                   gradient_steps=budget)
+        report = json.loads(path.with_name("training.json").read_text())
+        epoch, = report["replay"]["epochs"]
+        assert report["updates"] == budget == epoch["updates"]
+        assert report["cumulative_updates"] == len(steps)
+        assert epoch["new_samples"] == epoch["samples"] == budget * 2
+        assert sum(s["cumulative_draws"] for s in replay.sources) == len(steps) * 2
+        score = report["next_batch"]
+        assert score["after"]["episodes"][0]["seed"] == i
+        if i == 1:
+            initial = score["after"]["mean"]
+        else:
+            assert score["before"]["mean"] == initial
+            assert score["after"]["mean"] != initial
+    assert steps[0] is steps[2] and steps[2] is not steps[3]
+
+
+def test_frequency_replay_window_and_repeated_draw_counts():
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    pool = ReplayWindow(volume=10, replay_round_decay=.9 ** .2, policy_window_rounds=50)
+    for i in range(51):
+        pool.append([torch.arange(2)], "v", 1, str(i))
+    assert pool.policy_start() == 2
+    rng = torch.Generator().manual_seed(43)
+    limited = pool.draw(rng, sample_count=2)
+    assert sorted(limited.tolist()) == [100, 101]
+    extended = pool.draw(rng, sample_count=47)
+    assert len(extended) == 47
+    counts = torch.bincount(torch.cat((limited, extended)), minlength=102)
+    assert [s["cumulative_draws"] for s in pool.sources] == counts.reshape(51, 2).sum(1).tolist()
+
+
+def test_eplus_legacy_replay_and_window_restore(tmp_path):
+    from src.j2_mcts_v4_train import ReplayWindow
+
+    legacy = ReplayWindow(volume=10)
+    assert (legacy.replay_round_decay, legacy.policy_window_rounds) == (1., None)
+    pool = ReplayWindow(volume=10, policy_window_rounds=50, replay_round_decay=.9 ** .2)
+    pool.append([torch.arange(3)], "v", 1, "parent")
+    pool.previous_hash = "parent"
+    pool.previous_state = {"x": torch.ones(3)}
+    pool.total_updates = 3
+    path = tmp_path / "fixture.pt"
+    pool.save(path, "child")
+    with pytest.raises(ValueError, match="Replay"):
+        legacy.restore(path, "child", 1, "v", 1)
+    resume = ReplayWindow(volume=10, policy_window_rounds=50, replay_round_decay=.9 ** .2)
+    resume.restore(path, "child", 1, "v", 1)
+    assert resume.total_updates == 3 and resume.previous_hash == "parent"
+    assert torch.equal(resume.previous_state["x"], pool.previous_state["x"])

@@ -28,6 +28,7 @@ from src.experiment_tracking import atomic_json, evaluation_fingerprint, sha256
 from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_macro,
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
+from src.j2_mcts_v4_schedule import EVALUATION_SEARCHES, TrainingSchedule, configure, evaluate
 from src.j2_mcts_v4_train import FitConfig, FixedProbes, ReplayWindow, fit
 from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig
 
@@ -35,7 +36,6 @@ if _affinity is not None:
     restore_affinity(_affinity)
 
 
-EVALUATION_SEARCHES = (128, 64, 32)
 EVALUATION_MICROSTEPS = 1200
 
 
@@ -179,7 +179,7 @@ def restore_branch(live, contract, job):
     raise RuntimeError("Missing branch point")
 
 
-def collect_branches(job, folder, paths, environments):
+def collect_branches(job, folder, paths, environments, run_episode=None):
     branches, records = [], []
     for path in paths:
         seed = int(path.name)
@@ -202,7 +202,7 @@ def collect_branches(job, folder, paths, environments):
         records.append(dict(seed=seed, branch=branch, original_status=parent["disposition"],
                             original_time_s=parent["duration_s"]))
     with ThreadPoolExecutor(max_workers=environments) as executor:
-        list(executor.map(launch, branches))
+        list(executor.map(run_episode or launch, branches))
     for record, path in zip(records, branches):
         result = json.loads((path / "summary.json").read_text())
         record.update(branch_status=result["disposition"], branch_time_s=result["duration_s"],
@@ -407,7 +407,7 @@ def decision_metrics(decisions, config):
                 lateral_visit_fraction=visited / lateral if lateral else None)
 
 
-def collect(base, folder, seeds, index, environments, native=None):
+def collect(base, folder, seeds, index, environments, native=None, run_episode=None):
     folder.mkdir(parents=True, exist_ok=False)
     episodes = []
     for seed in seeds:
@@ -417,7 +417,7 @@ def collect(base, folder, seeds, index, environments, native=None):
     start = perf_counter()
     # The orchestrator never forks a SUMO state. Each exec'd episode has a single-threaded parent.
     with ThreadPoolExecutor(max_workers=environments) as executor:
-        list(executor.map(launch, episodes))
+        list(executor.map(run_episode or launch, episodes))
     wall = perf_counter() - start
     rows = [json.loads((p / "summary.json").read_text()) for p in episodes]
     def applied():
@@ -534,6 +534,7 @@ def compare(job, spec, output, index):
 
 
 def run(spec, output, *, prepare_only=False):
+    spec = configure(spec)
     stage = spec["stage"]
     resume = spec.get("resume_from")
     if resume and (stage != "iterate" or "probes" in spec):
@@ -567,17 +568,19 @@ def run(spec, output, *, prepare_only=False):
             if (set(noise) != {"gumbel_scale"} or not isfinite(noise["gumbel_scale"])
                     or noise["gumbel_scale"] < 0):
                 raise ValueError("Score-based iteration requires nonnegative Gumbel scale only")
+        replay_options = {k: spec[k] for k in ("replay_round_decay", "policy_window_rounds") if k in spec}
         if "replay_volume" in spec:
             if "replay_rounds" in spec or fit_config.epochs != 1:
                 raise ValueError("replay_volume requires fit.epochs=1 and no replay_rounds")
-            replay = ReplayWindow(volume=spec["replay_volume"])
+            replay = ReplayWindow(volume=spec["replay_volume"], **replay_options)
         else:
-            replay = ReplayWindow(spec.get("replay_rounds", 10))
+            replay = ReplayWindow(spec.get("replay_rounds", 10), **replay_options)
             spec = dict(spec, replay_rounds=replay.history.maxlen)
         if type(fit_config.seed) is not int or fit_config.seed < 0 or min(seeds) < 0:
             raise ValueError("Training and traffic seeds must be nonnegative integers")
         schedule = training_schedule(seeds, spec["rounds"], spec.get("episodes_per_round"), fit_config.seed)
-        spec = dict(spec, root_noise=noise, seed_schedule=schedule)
+        spec = dict(spec, root_noise=noise, seed_schedule=schedule,
+                    replay_round_decay=replay.replay_round_decay, policy_window_rounds=replay.policy_window_rounds)
         probes = None
         if "probes" in spec:
             probes = FixedProbes(spec["probes"], contract)
@@ -589,6 +592,8 @@ def run(spec, output, *, prepare_only=False):
         job.update(root_noise=spec["root_noise"], training_seed=fit_config.seed)
     elif "root_noise" in spec:
         raise ValueError("Root noise is only supported during policy iteration")
+    elif {"replay_round_decay", "policy_window_rounds"} & spec.keys():
+        raise ValueError("replay_round_decay and policy_window_rounds require the iterate stage")
     elif {"visit_temperature", "branch_probability", "replay_rounds", "replay_volume", "episodes_per_round", "validation", "probes"} & spec.keys():
         raise ValueError("Replay, training schedule and validation require policy iteration")
     if stage == "expert":
@@ -596,8 +601,10 @@ def run(spec, output, *, prepare_only=False):
     else:
         settings = SearchConfig(**spec["search"])
         checkpoint = Path(spec["checkpoint"])
-        spec = dict(spec, search=asdict(settings), checkpoint_hash=sha256(checkpoint))
-        job.update(checkpoint=str(checkpoint), parent_hash=spec["checkpoint_hash"], search=asdict(settings))
+        job.update(checkpoint=str(checkpoint), parent_hash=sha256(checkpoint), search=asdict(settings))
+        if spec.get("checkpoint_hash", job["parent_hash"]) != job["parent_hash"]:
+            raise ValueError("Initial checkpoint_hash mismatch")
+        spec = dict(spec, checkpoint_hash=job["parent_hash"], search=asdict(settings))
         if stage == "compare":
             if (type(spec["first_count"]) is not int or not 0 < spec["first_count"] < len(seeds)
                     or spec["environments"] != 1 or settings.root_mode != "puct"
@@ -607,7 +614,6 @@ def run(spec, output, *, prepare_only=False):
         if stage == "evaluate":
             if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
                 raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
-            spec = dict(spec, evaluation_searches=EVALUATION_SEARCHES)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
                          text=True, capture_output=True)
     manifest = dict(spec=spec, version=contract.version,
@@ -636,26 +642,40 @@ def run(spec, output, *, prepare_only=False):
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
         fit(paths, output / "initial", contract, fit_config)
     elif stage == "iterate":
-        for step, round_seeds in enumerate(schedule[start:], start + 1):
-            folder = output / f"round-{step}"
-            job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
-            paths = collect(job, folder, round_seeds, index, spec["environments"])
-            if job["branch_probability"]:
-                paths = paths + collect_branches(job, folder, paths, spec["environments"])
-            checkpoint = fit(paths, folder / "update", contract, fit_config,
-                             parent=checkpoint, c=settings.c, replay=replay, probes=probes)
-            if step == len(schedule) and settings.lc_rollout_macros:
-                replay.save(folder / "update" / "replay.pt", sha256(checkpoint))
-            if dev is not None and step % dev["every"] == 0:
-                evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
-                                  contract=job["contract"], checkpoint=str(checkpoint),
-                                  parent_hash=sha256(checkpoint), search=asdict(settings))
-                collect(evaluation, folder / "validation", dev["seeds"], dev_index, 1)
+        started = perf_counter()
+        round_times = []
+        with TrainingSchedule(spec, launch) as tasks:
+            for step, round_seeds in enumerate(schedule[start:], start + 1):
+                tasks.check()
+                folder = output / f"round-{step}"
+                job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
+                collect_start = perf_counter()
+                paths = collect(job, folder, round_seeds, index, spec["environments"], None, tasks.episode)
+                if job["branch_probability"]:
+                    paths = paths + collect_branches(job, folder, paths, spec["environments"], tasks.episode)
+                tasks.check()
+                fit_start = perf_counter()
+                checkpoint = fit(paths, folder / "update", contract, fit_config,
+                                 gradient_steps=spec["gradient_steps"],
+                                 parent=checkpoint, c=settings.c, replay=replay, probes=probes)
+                if step == len(schedule) and settings.lc_rollout_macros:
+                    replay.save(folder / "update" / "replay.pt", sha256(checkpoint))
+                timing = dict(round=step, main_episodes=len(round_seeds),
+                              collect_s=fit_start - collect_start, fit_and_save_s=perf_counter() - fit_start,
+                              cumulative_updates=replay.total_updates)
+                round_times.append(timing)
+                atomic_json(folder / "timing.json", timing)
+                if dev is not None and step % dev["every"] == 0:
+                    evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
+                                      contract=job["contract"], checkpoint=str(checkpoint),
+                                      parent_hash=sha256(checkpoint), search=asdict(settings))
+                    tasks.validate(collect, evaluation, folder / "validation", dev["seeds"], dev_index)
+        atomic_json(output / "timing.json", dict(wall_s=perf_counter() - started,
+                                                 async_validation=spec["async_validation"],
+                                                 rounds=round_times, validation=tasks.validation_times,
+                                                 cumulative_updates=replay.total_updates))
     else:
-        for limit in EVALUATION_SEARCHES:
-            evaluation = dict(job, search=dict(job["search"], searches=limit))
-            collect(evaluation, output / f"search-{limit}", seeds, index, spec["environments"],
-                    native=Path(spec["native"]) if spec.get("native") else None)
+        evaluate(collect, launch, job, spec, output, index)
 
 
 def main():

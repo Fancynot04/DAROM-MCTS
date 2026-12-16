@@ -6,6 +6,9 @@
 !/requirements.txt
 !/conf/
 !/conf/j2-mcts-development.json
+!/conf/j2-mcts-v4-runtime.json
+!/conf/j2-mcts-v4-eplus-lc5-eval.json
+!/conf/j2-mcts-v4-eplus-lc5-train.json
 !/src/
 !/src/agents/
 !/src/agents/j2_darom_encoder.py
@@ -101,4 +104,5 @@
 !/src/j2_mcts_v4_runtime.py
 !/src/j2_mcts_v4_train.py
 !/src/j2_mcts_v4.py
+!/src/j2_mcts_v4_schedule.py
 !/tests/test_j2_mcts_v4.py

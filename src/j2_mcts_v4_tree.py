@@ -103,8 +103,8 @@ class SearchConfig:
             raise ValueError("max_depth must be a positive integer")
         if any(type(x) is not int for x in (self.workers, self.c, self.searches, self.microsteps, self.batch_size)):
             raise ValueError("Search counts and c must be integers")
-        if self.workers not in (8, 16, 32) or self.c not in (0, 1):
-            raise ValueError("Expected 8/16/32 workers and c in {0, 1}")
+        if self.workers not in (8, 10, 12, 16, 32) or self.c not in (0, 1):
+            raise ValueError("Expected 8/10/12/16/32 workers and c in {0, 1}")
         if min(self.searches, self.batch_size) < 1 or self.microsteps < MACRO_STEPS:
             raise ValueError("Invalid search or inference budget")
         for x in (self.exploration, self.virtual_loss, self.wait_ms,
