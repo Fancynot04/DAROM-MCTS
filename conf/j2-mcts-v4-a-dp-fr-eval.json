@@ -1,23 +1,16 @@
 {
   "binary": "inputs/sumo",
-  "checkpoint": "outputs/train-c0.2/round-60/update/model.pt",
+  "checkpoint": "outputs/train-c0.2/round-300/update/model.pt",
   "contract": "src.j2_mcts_v4_contract",
-  "environments": 1,
   "native": "inputs/Native",
   "search": {
-    "workers": 16,
-    "searches": 128,
-    "microsteps": 1200,
-    "max_depth": 20,
     "lc_rollout_macros": 5,
     "c": 0.2,
     "speed_time_scale": 100.0,
     "fail_decay_scale": 20.0,
     "reuse_visit_decay": 0.3,
     "exploration": 1.5,
-    "virtual_loss": 1,
-    "batch_size": 8,
-    "wait_ms": 1
+    "virtual_loss": 1
   },
   "seeds": [
     22001, 22002, 22003, 22004, 22005, 22006, 22007, 22008, 22009, 22010,

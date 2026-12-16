@@ -1,8 +1,8 @@
 {
   "binary": "inputs/sumo",
   "checkpoint": "inputs/initial.pt",
+  "checkpoint_hash": "f752ab87f8fd66b9f96106e7fcacb12dbe1f1347037e88dd1381cbacb2513fbf",
   "contract": "src.j2_mcts_v4_contract",
-  "environments": 2,
   "fit": {
     "optimizer": "Adam",
     "lr": 0.0003,
@@ -21,22 +21,16 @@
     "epsilon": 0.15,
     "alpha": 0.3
   },
-  "rounds": 30,
+  "rounds": 300,
   "save_replay": true,
   "search": {
-    "workers": 16,
-    "searches": 128,
-    "microsteps": 1200,
-    "max_depth": 20,
     "lc_rollout_macros": 5,
     "c": 0.5,
     "speed_time_scale": 250.0,
     "fail_decay_scale": null,
     "reuse_visit_decay": 0.3,
     "exploration": 1.5,
-    "virtual_loss": 1,
-    "batch_size": 8,
-    "wait_ms": 1
+    "virtual_loss": 1
   },
   "seeds": [
     46101, 46102, 46103, 46104, 46105, 46106, 46107, 46108, 46109, 46110,
@@ -63,12 +57,13 @@
   "stage": "iterate",
   "traffic": "inputs/traffic",
   "traffic_index": "inputs/medium-index.json",
-  "episodes_per_round": 10,
+  "episodes_per_round": 2,
+  "gradient_steps": "auto",
   "replay_volume": 10,
-  "replay_round_decay": 0.9,
-  "policy_window_rounds": 10,
+  "replay_round_decay": 0.9791483623609768,
+  "policy_window_rounds": 50,
   "validation": {
-    "every": 5,
+    "every": 25,
     "seeds": [46401, 46402, 46403, 46404, 46405, 46406, 46407, 46408, 46409, 46410]
   },
   "probes": "inputs/observations.json"
