@@ -1,6 +1,7 @@
 """Supervised V3-B initialization and one round of V4-A policy iteration."""
 
 from collections import deque
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 import json
 from math import fsum, isfinite, log
@@ -148,6 +149,33 @@ class FixedProbes:
                     kl_previous_to_current=kl, risk=risk, lateral=lateral)
 
 
+@torch.no_grad()
+def _prediction_errors(model, tensors, episodes):
+    """Score applied mainline decisions before fitting, with equal weight per episode."""
+    obs, legal, pi, targets = tensors[:4]
+    result = []
+    offset = 0
+    for episode in episodes:
+        block = slice(offset, offset + episode["samples"])
+        offset = block.stop
+        if "branch_step" in episode:
+            continue
+        valid = pi[block].sum(1) > 0  # exclude value-only DeadEnd rows
+        if not valid.any():
+            continue
+        mask = legal[block][valid]
+        logits, values = model(obs[block][valid], mask)
+        logp = logits.double().log_softmax(-1).masked_fill(~mask, 0.)
+        target = pi[block][valid].double()
+        kl = (target * (target.clamp_min(1e-30).log() - logp)).sum(1).mean()
+        s, f = (values.double() - targets[block][valid]).square().mean(0)
+        result.append(dict(seed=episode["seed"], decisions=len(target),
+                           policy_kl=float(kl), success_mse=float(s), failure_mse=float(f)))
+    keys = ("policy_kl", "success_mse", "failure_mse")
+    averages = {k: sum(row[k] for row in result) / len(result) for k in keys} if result else None
+    return dict(episodes=result, mean=averages)
+
+
 class ReplayWindow:
     """One iteration run's validated, immutable training targets, grouped by round."""
 
@@ -174,6 +202,25 @@ class ReplayWindow:
         self.sources = deque(maxlen=rounds)
         self.step = 0
         self.objective = None
+        self.total_updates = 0
+        self.previous_state = None
+        self.previous_hash = None
+
+    def score_next_batch(self, model, tensors, episodes, parent_hash):
+        """Compare the previous update's input and output on this round's fresh data."""
+        frozen = deepcopy(model).eval()
+        current = _prediction_errors(frozen, tensors, episodes)
+        previous = delta = None
+        if self.previous_state is not None:
+            frozen.load_state_dict(self.previous_state)
+            previous = _prediction_errors(frozen, tensors, episodes)
+            if current["mean"]:
+                delta = {k: value - previous["mean"][k] for k, value in current["mean"].items()}
+        report = dict(before_hash=self.previous_hash, after_hash=parent_hash,
+                      before=previous, after=current, delta=delta)
+        self.previous_state = deepcopy(model.state_dict())
+        self.previous_hash = parent_hash
+        return report
 
     def append(self, tensors, version, c, parent_hash, episodes=(), *,
                speed_time_scale=DEFAULT_SPEED_TIME_SCALE, fail_decay_scale=DEFAULT_FAIL_DECAY_SCALE):
@@ -220,14 +267,14 @@ class ReplayWindow:
                 keys.append(log_weight - log(-log(u)))
         return torch.tensor(sorted(range(len(keys)), key=keys.__getitem__, reverse=True)[:k])
 
-    def draw(self, generator):
+    def draw(self, generator, *, sample_count=None):
         sizes = [s["samples"] for s in self.sources]
         total, new = sum(sizes), sizes[-1]
+        old = total - new
         if self.volume is None:
             ids = torch.randperm(total, generator=generator)[:new]
         else:
             # New states form the tail. Draw only from the preceding rounds, once at most.
-            old = total - new
             limit = min((self.volume - 1) * new, old)
             if self.replay_round_decay == 1.0:
                 prior = torch.randperm(old, generator=generator)[:limit]
@@ -235,15 +282,27 @@ class ReplayWindow:
                 prior = self._weighted_history(limit, generator)
             ids = torch.cat((prior, torch.arange(old, total)))
             ids = ids[torch.randperm(len(ids), generator=generator)]
-        selected = torch.zeros(total, dtype=torch.bool)
-        selected[ids] = True
-        for source, mask in zip(self.sources, selected.split(sizes)):
-            source["cumulative_draws"] += int(mask.sum())
+        if sample_count is not None and sample_count != len(ids):
+            # Keep the automatic draw as the candidate pool. Prefer fresh rows
+            # when capping it, reshuffle each pass when more updates are requested.
+            if sample_count < len(ids):
+                if self.volume is not None:
+                    ids = torch.cat((ids[ids >= old], ids[ids < old]))[:sample_count]
+                    ids = ids[torch.randperm(len(ids), generator=generator)]
+                else:
+                    ids = ids[:sample_count]
+            else:
+                extra = (sample_count - 1) // len(ids)
+                passes = [ids[torch.randperm(len(ids), generator=generator)] for _ in range(extra)]
+                ids = torch.cat([ids, *passes])[:sample_count]
+        counts = torch.bincount(ids, minlength=total)
+        for source, count in zip(self.sources, counts.split(sizes)):
+            source["cumulative_draws"] += int(count.sum())
         return ids
 
 
 def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, replay=None, probes=None,
-        speed_time_scale=DEFAULT_SPEED_TIME_SCALE, fail_decay_scale=DEFAULT_FAIL_DECAY_SCALE):
+        gradient_steps="auto", speed_time_scale=DEFAULT_SPEED_TIME_SCALE, fail_decay_scale=DEFAULT_FAIL_DECAY_SCALE):
     if (parent is None) != (c is None):
         raise ValueError("Joint training needs the generating network and its c")
     if parent is not None:
@@ -253,6 +312,12 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
     parent_hash = None if parent is None else sha256(parent)
     if replay is not None and replay.volume is not None and config.epochs != 1:
         raise ValueError("replay_volume requires fit.epochs=1")
+    sample_count = None
+    if gradient_steps != "auto":
+        if (type(gradient_steps) is not int or gradient_steps < 1 or replay is None
+                or config.epochs != 1):
+            raise ValueError("Fixed gradient_steps needs a positive integer, replay and one epoch")
+        sample_count = gradient_steps * config.batch_size
     episodes = []
     samples = [sample for path in folders
                for sample in examples(path, contract, stage, parent_hash, c, provenance=episodes, **scales)]
@@ -267,8 +332,10 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
                zip(zip(*samples), (torch.float32, torch.bool, torch.float32, torch.float32, torch.float32))]
     policy_samples = int((tensors[2].sum(1) > 0).sum())
     sampling = {}
+    prediction = None
     generator = None
     if replay is not None:
+        prediction = replay.score_next_batch(model, tensors, episodes, parent_hash)
         # Count failed outcomes independently of discounted (possibly underflowed) F.
         failed = torch.tensor([e["failed"] for e in episodes for _ in range(e["samples"])])
         pool = replay.append([*tensors, failed], contract.version, c, parent_hash, episodes, **scales)
@@ -286,10 +353,12 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
     policy_start = replay.policy_start() if replay is not None else 0
     optimizer = getattr(torch.optim, config.optimizer)(model.parameters(), lr=config.lr)
     losses = []
+    updates = 0
     for _ in range(config.epochs):
         totals = torch.zeros(3)
         counts = torch.zeros(3)
-        draw = replay.draw(generator) if replay is not None else torch.randperm(len(samples))
+        draw = (replay.draw(generator, sample_count=sample_count) if replay is not None
+                else torch.randperm(len(samples)))
         for ids in draw.split(config.batch_size):
             batch = [t[ids] for t in tensors]
             if policy_start:
@@ -307,6 +376,7 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
+            updates += 1
             sizes = torch.tensor([valid, batch[4].sum().item(), len(ids)])
             totals += terms.detach() * sizes
             counts += sizes
@@ -318,6 +388,11 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
                 new_samples=len(draw) - historical, historical_samples=historical,
                 updates=(len(draw) + config.batch_size - 1) // config.batch_size,
                 failure_samples=int(failed[draw].sum())))
+    iteration = {}
+    if replay is not None:
+        replay.total_updates += updates
+        iteration = dict(gradient_steps=gradient_steps, updates=updates,
+                         cumulative_updates=replay.total_updates, next_batch=prediction)
     output.mkdir(parents=True, exist_ok=False)
     checkpoint = output / "model.pt"
     data = dict(version=contract.version, obs_dim=contract.obs_dim, model=model.state_dict(),
@@ -327,6 +402,7 @@ def fit(folders, output, contract, config: FitConfig, *, parent=None, c=None, re
         atomic_json(output / "probes.json", dict(initial=initial, current=probes.measure(model)))
     atomic_json(output / "training.json", dict(stage=stage, c=c, parent_hash=parent_hash,
                 config=asdict(config), **scales, samples=len(samples), policy_samples=policy_samples,
+                **iteration,
                 replay=sampling or None,
                 losses_policy_S_F=losses, model_hash=sha256(checkpoint)))
     return checkpoint

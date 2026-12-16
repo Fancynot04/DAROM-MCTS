@@ -1,0 +1,15 @@
+{
+  "training_environments": 2,
+  "async_validation": true,
+  "max_search_workers": 32,
+  "evaluation_searches": [128, 64],
+  "evaluation_environments_per_budget": 1,
+  "search": {
+    "workers": 16,
+    "searches": 128,
+    "microsteps": 1200,
+    "max_depth": 20,
+    "batch_size": 8,
+    "wait_ms": 1
+  }
+}

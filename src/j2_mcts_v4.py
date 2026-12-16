@@ -28,6 +28,7 @@ from src.experiment_tracking import atomic_json, evaluation_fingerprint, sha256
 from src.j2_mcts import (ACTION_ORDER, DT, EGO, FEASIBLE, FORMAL_SEEDS, advance_macro,
                          episode_metrics, jsonl, make_worker, normalize_ids, sample)
 from src.j2_mcts_v4_runtime import Branches, adjudicate, capture, inference, plan
+from src.j2_mcts_v4_schedule import EVALUATION_SEARCHES, TrainingSchedule, configure, evaluate
 from src.j2_mcts_v4_train import FitConfig, FixedProbes, ReplayWindow, fit
 from src.j2_mcts_v4_tree import Outcome, RootNoise, SearchConfig, SearchOptions, check_c
 
@@ -35,7 +36,6 @@ if _affinity is not None:
     restore_affinity(_affinity)
 
 
-EVALUATION_SEARCHES = (128, 64, 32)
 EVALUATION_MICROSTEPS = 1200
 
 
@@ -179,7 +179,7 @@ def restore_branch(live, contract, job):
     raise RuntimeError("Missing branch point")
 
 
-def collect_branches(job, folder, paths, environments):
+def collect_branches(job, folder, paths, environments, run_episode=None):
     branches, records = [], []
     for path in paths:
         seed = int(path.name)
@@ -202,7 +202,7 @@ def collect_branches(job, folder, paths, environments):
         records.append(dict(seed=seed, branch=branch, original_status=parent["disposition"],
                             original_time_s=parent["duration_s"]))
     with ThreadPoolExecutor(max_workers=environments) as executor:
-        list(executor.map(launch, branches))
+        list(executor.map(run_episode or launch, branches))
     for record, path in zip(records, branches):
         result = json.loads((path / "summary.json").read_text())
         record.update(branch_status=result["disposition"], branch_time_s=result["duration_s"],
@@ -407,7 +407,7 @@ def decision_metrics(decisions, config):
                 lateral_visit_fraction=visited / lateral if lateral else None)
 
 
-def collect(base, folder, seeds, index, environments, native=None):
+def collect(base, folder, seeds, index, environments, native=None, run_episode=None):
     folder.mkdir(parents=True, exist_ok=False)
     episodes = []
     for seed in seeds:
@@ -417,7 +417,7 @@ def collect(base, folder, seeds, index, environments, native=None):
     start = perf_counter()
     # The orchestrator never forks a SUMO state. Each exec'd episode has a single-threaded parent.
     with ThreadPoolExecutor(max_workers=environments) as executor:
-        list(executor.map(launch, episodes))
+        list(executor.map(run_episode or launch, episodes))
     wall = perf_counter() - start
     rows = [json.loads((p / "summary.json").read_text()) for p in episodes]
     def applied():
@@ -533,7 +533,8 @@ def compare(job, spec, output, index):
         atomic_json(output / f"through-group-{group}.json", report)
 
 
-def run(spec, output):
+def run(spec, output, *, prepare_only=False):
+    spec = configure(spec)
     stage = spec["stage"]
     if stage not in ("expert", "iterate", "evaluate", "compare"):
         raise ValueError("Unknown V4 stage")
@@ -605,8 +606,10 @@ def run(spec, output):
     else:
         settings = SearchConfig(**search)
         checkpoint = Path(spec["checkpoint"])
-        spec = dict(spec, checkpoint_hash=sha256(checkpoint))
-        job.update(checkpoint=str(checkpoint), parent_hash=spec["checkpoint_hash"], search=asdict(settings))
+        job.update(checkpoint=str(checkpoint), parent_hash=sha256(checkpoint), search=asdict(settings))
+        if spec.get("checkpoint_hash", job["parent_hash"]) != job["parent_hash"]:
+            raise ValueError("Initial checkpoint_hash mismatch")
+        spec = dict(spec, checkpoint_hash=job["parent_hash"])
         if stage == "compare":
             if (type(spec["first_count"]) is not int or not 0 < spec["first_count"] < len(seeds)
                     or spec["environments"] != 1 or settings.root_mode != "puct"
@@ -616,7 +619,6 @@ def run(spec, output):
         if stage == "evaluate":
             if (settings.searches, settings.microsteps) != (EVALUATION_SEARCHES[0], EVALUATION_MICROSTEPS):
                 raise ValueError("Evaluation starts at 128 searches with 1,200 microsteps per decision")
-            spec = dict(spec, evaluation_searches=EVALUATION_SEARCHES)
     spec = dict(spec, search={**search, **asdict(settings)})
     scales = dict(speed_time_scale=settings.speed_time_scale, fail_decay_scale=settings.fail_decay_scale)
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
@@ -625,30 +627,46 @@ def run(spec, output):
     atomic_json(output / "manifest.json", dict(spec=spec, version=contract.version,
                 obs_dim=contract.obs_dim, input_hash=sha256(index_file), source_commit=git.stdout.strip() or None,
                 source_hashes=evaluation_fingerprint(), actions=ACTION_ORDER))
+    if prepare_only:
+        return
     if stage == "compare":
         compare(job, spec, output, index)
     elif stage == "expert":
         paths = collect(job, output / "expert", seeds, index, spec["environments"])
         fit(paths, output / "initial", contract, fit_config, **scales)
     elif stage == "iterate":
-        for step, round_seeds in enumerate(schedule, 1):
-            folder = output / f"round-{step}"
-            job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
-            paths = collect(job, folder, round_seeds, index, spec["environments"])
-            if job["branch_probability"]:
-                paths = paths + collect_branches(job, folder, paths, spec["environments"])
-            checkpoint = fit(paths, folder / "update", contract, fit_config,
-                             parent=checkpoint, c=settings.c, replay=replay, probes=probes, **scales)
-            if dev is not None and step % dev["every"] == 0:
-                evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
-                                  contract=job["contract"], checkpoint=str(checkpoint),
-                                  parent_hash=sha256(checkpoint), search=asdict(settings))
-                collect(evaluation, folder / "validation", dev["seeds"], dev_index, 1)
+        started = perf_counter()
+        round_times = []
+        with TrainingSchedule(spec, launch) as tasks:
+            for step, round_seeds in enumerate(schedule, 1):
+                tasks.check()
+                folder = output / f"round-{step}"
+                job.update(stage="collect", round=step, checkpoint=str(checkpoint), parent_hash=sha256(checkpoint))
+                collect_start = perf_counter()
+                paths = collect(job, folder, round_seeds, index, spec["environments"], None, tasks.episode)
+                if job["branch_probability"]:
+                    paths = paths + collect_branches(job, folder, paths, spec["environments"], tasks.episode)
+                tasks.check()
+                fit_start = perf_counter()
+                checkpoint = fit(paths, folder / "update", contract, fit_config,
+                                 gradient_steps=spec["gradient_steps"],
+                                 parent=checkpoint, c=settings.c, replay=replay, probes=probes, **scales)
+                timing = dict(round=step, main_episodes=len(round_seeds),
+                              collect_s=fit_start - collect_start, fit_and_save_s=perf_counter() - fit_start,
+                              cumulative_updates=replay.total_updates)
+                round_times.append(timing)
+                atomic_json(folder / "timing.json", timing)
+                if dev is not None and step % dev["every"] == 0:
+                    evaluation = dict(stage="evaluate", traffic=dev["traffic"], binary=job["binary"],
+                                      contract=job["contract"], checkpoint=str(checkpoint),
+                                      parent_hash=sha256(checkpoint), search=asdict(settings))
+                    tasks.validate(collect, evaluation, folder / "validation", dev["seeds"], dev_index)
+        atomic_json(output / "timing.json", dict(wall_s=perf_counter() - started,
+                                                 async_validation=spec["async_validation"],
+                                                 rounds=round_times, validation=tasks.validation_times,
+                                                 cumulative_updates=replay.total_updates))
     else:
-        for limit in EVALUATION_SEARCHES:
-            evaluation = dict(job, search=dict(job["search"], searches=limit))
-            collect(evaluation, output / f"search-{limit}", seeds, index, spec["environments"],
-                    native=Path(spec["native"]) if spec.get("native") else None)
+        evaluate(collect, launch, job, spec, output, index)
 
 
 def main():
@@ -657,6 +675,7 @@ def main():
     choices.add_argument("--config", type=Path, help="V4 JSON specification")
     choices.add_argument("--episode", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--output", type=Path, help="New directory for run artifacts")
+    parser.add_argument("--prepare-only", action="store_true", help="Write the manifest without running episodes or fits")
     parser.add_argument("--replay-backend", choices=["fork"], help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.episode:
@@ -666,7 +685,7 @@ def main():
     else:
         if args.output is None:
             parser.error("Specify a new --output directory")
-        run(json.loads(args.config.read_text()), args.output)
+        run(json.loads(args.config.read_text()), args.output, prepare_only=args.prepare_only)
 
 
 if __name__ == "__main__":
